@@ -1,0 +1,16 @@
+{{- if and (eq .Values.backend "local") (eq .Values.cache.type "pvc") }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "gvxr.fullname" . }}-cache
+  labels:
+    {{- include "gvxr.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.cache.pvc.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.cache.pvc.size }}
+{{- end }}

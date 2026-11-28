@@ -1,0 +1,4 @@
+/dist/
+/build/
+/gvx-actions-runner
+*.tgz

@@ -1,0 +1,101 @@
+# Repository, organization, or enterprise URL where the scale set registers.
+githubConfigUrl: ""
+# Scale set name; workflows target it with `runs-on: <name>`. Defaults to the release name.
+scaleSetName: ""
+# Extra labels. The scale set name is always a label.
+labels: []
+runnerGroup: default
+
+# Scale to zero: no runner Pod or sandbox exists while no job waits.
+minRunners: 0
+maxRunners: 4
+# Delete the scale set from GitHub when the controller stops (for example on helm uninstall).
+deleteScaleSetOnExit: false
+
+auth:
+  # Name of an existing Secret. Keys: github_token, or github_app_client_id,
+  # github_app_installation_id, and github_app_private_key.
+  existingSecret: ""
+  # Personal access token (prefer a GitHub App).
+  token: ""
+  githubApp:
+    clientId: ""
+    installationId: ""
+    privateKey: ""
+
+image:
+  repository: ghcr.io/gosuda/gvx-serverless-actions-runner
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# kubernetes: one short-lived Pod per job (the controller stays small, idle cost is zero).
+# local: sandboxes run inside the controller Pod (size the controller for maxRunners).
+backend: kubernetes
+
+# Settings of each gvx runner sandbox.
+runner:
+  image: ghcr.io/actions/actions-runner:latest
+  memory: 4g
+  cpus: "2"
+  # Disk-backed ephemeral _work volume; empty keeps _work in memory.
+  workDiskSize: 20g
+  pidsLimit: 0
+  hostCACerts: false
+  extraRungvxArgs: ""
+
+# Runner Pods (backend: kubernetes).
+runnerPod:
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+    limits: {}
+  # Node directory that keeps the gvx layer cache warm across runner Pods.
+  # Empty uses an emptyDir, so each job pulls and compiles the runner image (about 1 minute).
+  cacheHostPath: /var/cache/gvx-actions-runner
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
+  runtimeClassName: ""
+
+# Controller Pod.
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+
+# Layer cache of the controller Pod (backend: local).
+cache:
+  # emptyDir, hostPath, or pvc
+  type: emptyDir
+  hostPath: /var/cache/gvx-actions-runner
+  pvc:
+    storageClassName: ""
+    size: 20Gi
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+metrics:
+  service:
+    enabled: false
+    port: 8080
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+
+logLevel: info
+logFormat: json
+extraEnv: []

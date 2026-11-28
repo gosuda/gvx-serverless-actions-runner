@@ -1,0 +1,12 @@
+Scale set "{{ include "gvxr.scaleSetName" . }}" registers at {{ .Values.githubConfigUrl }}.
+
+Target it from a workflow:
+
+  jobs:
+    build:
+      runs-on: {{ include "gvxr.scaleSetName" . }}
+
+With minRunners={{ .Values.minRunners }}, {{ if eq (int .Values.minRunners) 0 }}no runner {{ if eq .Values.backend "kubernetes" }}Pod{{ else }}sandbox{{ end }} exists until a job is queued{{ else }}{{ .Values.minRunners }} runner(s) stay warm{{ end }}.
+
+  kubectl -n {{ .Release.Namespace }} logs -f deploy/{{ include "gvxr.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/component=runner -w

@@ -1,0 +1,49 @@
+# One instance per scale set: systemctl enable --now gvx-actions-runner@NAME
+# reads /etc/gvx-actions-runner/NAME.env.
+[Unit]
+Description=gvx scale-to-zero GitHub Actions runner (%i)
+Documentation=https://github.com/gosuda/gvx-serverless-actions-runner
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=gvx-runner
+Group=gvx-runner
+EnvironmentFile=/etc/gvx-actions-runner/%i.env
+Environment=HOME=/var/cache/gvx-actions-runner
+Environment=GVX_RUNNER_CACHE_DIR=/var/cache/gvx-actions-runner
+Environment=GVX_RUNNER_RUNGVX=/usr/local/bin/rungvx
+ExecStart=/usr/local/bin/gvx-actions-runner
+Restart=always
+RestartSec=5
+# The controller gets SIGTERM first so it can stop and deregister its runners.
+KillMode=mixed
+TimeoutStopSec=90
+LimitNOFILE=1048576
+
+# The shared layer cache. rungvx needs no root, device, or kernel module.
+CacheDirectory=gvx-actions-runner
+CacheDirectoryMode=0700
+
+# Hardening. ptrace and seccomp stay available because the gvx systrap platform needs them.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

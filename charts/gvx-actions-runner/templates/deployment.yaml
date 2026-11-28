@@ -1,0 +1,231 @@
+{{- if not .Values.githubConfigUrl }}
+{{- fail "githubConfigUrl is required" }}
+{{- end }}
+{{- $local := eq .Values.backend "local" }}
+{{- $secret := include "gvxr.secretName" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gvxr.fullname" . }}
+  labels:
+    {{- include "gvxr.labels" . | nindent 4 }}
+spec:
+  # A scale set has one message session, so exactly one controller runs.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "gvxr.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gvxr.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/auth: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "gvxr.serviceAccountName" . }}
+      automountServiceAccountToken: {{ not $local }}
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 90
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        runAsNonRoot: true
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if and $local (eq .Values.cache.type "hostPath") }}
+      initContainers:
+        - name: cache-owner
+          image: {{ include "gvxr.image" . }}
+          command: [/bin/chown, "65532:65532", /cache]
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN]
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+      {{- end }}
+      containers:
+        - name: controller
+          image: {{ include "gvxr.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: GVX_RUNNER_URL
+              value: {{ .Values.githubConfigUrl | quote }}
+            - name: GVX_RUNNER_NAME
+              value: {{ include "gvxr.scaleSetName" . | quote }}
+            {{- with .Values.labels }}
+            - name: GVX_RUNNER_LABELS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: GVX_RUNNER_RUNNER_GROUP
+              value: {{ .Values.runnerGroup | quote }}
+            - name: GVX_RUNNER_MIN_RUNNERS
+              value: {{ .Values.minRunners | quote }}
+            - name: GVX_RUNNER_MAX_RUNNERS
+              value: {{ .Values.maxRunners | quote }}
+            - name: GVX_RUNNER_DELETE_SCALE_SET_ON_EXIT
+              value: {{ .Values.deleteScaleSetOnExit | quote }}
+            - name: GVX_RUNNER_BACKEND
+              value: {{ .Values.backend | quote }}
+            - name: GVX_RUNNER_RUNNER_IMAGE
+              value: {{ .Values.runner.image | quote }}
+            - name: GVX_RUNNER_RUNNER_MEMORY
+              value: {{ .Values.runner.memory | quote }}
+            - name: GVX_RUNNER_RUNNER_CPUS
+              value: {{ .Values.runner.cpus | quote }}
+            - name: GVX_RUNNER_WORK_DISK_SIZE
+              value: {{ .Values.runner.workDiskSize | quote }}
+            - name: GVX_RUNNER_PIDS_LIMIT
+              value: {{ .Values.runner.pidsLimit | quote }}
+            - name: GVX_RUNNER_HOST_CA_CERTS
+              value: {{ .Values.runner.hostCACerts | quote }}
+            {{- with .Values.runner.extraRungvxArgs }}
+            - name: GVX_RUNNER_EXTRA_RUNGVX_ARGS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if not $local }}
+            - name: GVX_RUNNER_PRE_PULL
+              value: "false"
+            - name: GVX_RUNNER_KUBE_IMAGE
+              value: {{ include "gvxr.image" . | quote }}
+            - name: GVX_RUNNER_KUBE_IMAGE_PULL_POLICY
+              value: {{ .Values.image.pullPolicy | quote }}
+            {{- with .Values.runnerPod.resources.requests }}
+            {{- with .cpu }}
+            - name: GVX_RUNNER_KUBE_CPU_REQUEST
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .memory }}
+            - name: GVX_RUNNER_KUBE_MEMORY_REQUEST
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.runnerPod.resources.limits }}
+            {{- with .cpu }}
+            - name: GVX_RUNNER_KUBE_CPU_LIMIT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .memory }}
+            - name: GVX_RUNNER_KUBE_MEMORY_LIMIT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.runnerPod.cacheHostPath }}
+            - name: GVX_RUNNER_KUBE_CACHE_HOST_PATH
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.runnerPod.nodeSelector }}
+            - name: GVX_RUNNER_KUBE_NODE_SELECTOR
+              value: {{ $sel := list }}{{ range $k, $v := . }}{{ $sel = append $sel (printf "%s=%s" $k $v) }}{{ end }}{{ join "," $sel | quote }}
+            {{- end }}
+            {{- with .Values.runnerPod.tolerations }}
+            - name: GVX_RUNNER_KUBE_TOLERATIONS
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- with .Values.runnerPod.priorityClassName }}
+            - name: GVX_RUNNER_KUBE_PRIORITY_CLASS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.runnerPod.runtimeClassName }}
+            - name: GVX_RUNNER_KUBE_RUNTIME_CLASS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            - name: GVX_RUNNER_HEALTH_ADDR
+              value: ":8080"
+            - name: GVX_RUNNER_LOG_LEVEL
+              value: {{ .Values.logLevel | quote }}
+            - name: GVX_RUNNER_LOG_FORMAT
+              value: {{ .Values.logFormat | quote }}
+            {{- if or .Values.auth.githubApp.privateKey .Values.auth.existingSecret }}
+            - name: GVX_RUNNER_APP_CLIENT_ID
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: github_app_client_id, optional: true}}
+            - name: GVX_RUNNER_APP_INSTALLATION_ID
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: github_app_installation_id, optional: true}}
+            - name: GVX_RUNNER_APP_PRIVATE_KEY
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: github_app_private_key, optional: true}}
+            {{- end }}
+            {{- if not .Values.auth.githubApp.privateKey }}
+            - name: GVX_RUNNER_TOKEN
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: github_token, optional: true}}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            {{- if $local }}
+            # The default AppArmor profile denies the ptrace calls of the gvx systrap
+            # platform. gvx confines each guest with its own seccomp and Landlock rules.
+            appArmorProfile:
+              type: Unconfined
+            {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if $local }}
+            - name: cache
+              mountPath: /cache
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if $local }}
+        - name: cache
+          {{- if eq .Values.cache.type "hostPath" }}
+          hostPath:
+            path: {{ .Values.cache.hostPath }}
+            type: DirectoryOrCreate
+          {{- else if eq .Values.cache.type "pvc" }}
+          persistentVolumeClaim:
+            claimName: {{ include "gvxr.fullname" . }}-cache
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

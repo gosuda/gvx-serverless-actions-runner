@@ -1,0 +1,40 @@
+# Runs on a deployed scale set. Start a controller with --name set to the
+# runs-on input, then dispatch this workflow.
+name: e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs-on:
+        description: Scale set name
+        required: true
+        default: gvx-z620
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: smoke ${{ matrix.n }}
+    runs-on: ${{ inputs.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    steps:
+      - name: Inspect the sandbox
+        run: |
+          uname -a
+          id
+          echo "cpus=$(nproc)"
+          free -m
+          df -h "$GITHUB_WORKSPACE"
+          echo "runner=$RUNNER_NAME"
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build and test inside the sandbox
+        run: go test -count=1 ./...
+      - name: Network egress
+        run: curl -fsS -o /dev/null -w '%{http_code}\n' https://api.github.com

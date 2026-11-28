@@ -1,0 +1,10 @@
+apiVersion: v2
+name: gvx-actions-runner
+description: Scale-to-zero GitHub Actions self-hosted runners in gvx (gVisor) sandboxes
+type: application
+version: 0.1.0
+appVersion: main
+home: https://github.com/gosuda/gvx-serverless-actions-runner
+sources:
+  - https://github.com/gosuda/gvx-serverless-actions-runner
+keywords: [github-actions, runner, gvisor, gvx, autoscaling, scale-to-zero]
