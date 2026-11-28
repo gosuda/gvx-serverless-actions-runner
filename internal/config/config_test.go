@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -62,5 +63,49 @@ func TestParseTrimsCredentialWhitespace(t *testing.T) {
 	}
 	if c.Token != "ghp_x" {
 		t.Errorf("token = %q, want the trailing newline trimmed", c.Token)
+	}
+}
+
+func TestEnvFileFeedsDefaultsAndLosesToEnvAndFlags(t *testing.T) {
+	path := t.TempDir() + "/r.env"
+	content := "\ufeff# comment\r\nexport GVX_RUNNER_URL=https://github.com/o/r\r\nGVX_RUNNER_NAME=\"from-file\"\r\n\r\nGVX_RUNNER_TOKEN='tok'\r\nGVX_RUNNER_MAX_RUNNERS=3\r\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Parse([]string{"--env-file", path, "--max-runners", "7"}, env(map[string]string{"GVX_RUNNER_NAME": "from-env"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RegistrationURL != "https://github.com/o/r" || c.Token != "tok" {
+		t.Errorf("file values not applied: %+v", c)
+	}
+	if c.ScaleSetName != "from-env" {
+		t.Errorf("name = %q, want the process environment to win", c.ScaleSetName)
+	}
+	if c.MaxRunners != 7 {
+		t.Errorf("max runners = %d, want the flag to win", c.MaxRunners)
+	}
+	if _, err := Parse(nil, env(map[string]string{"GVX_RUNNER_ENV_FILE": path})); err != nil {
+		t.Errorf("GVX_RUNNER_ENV_FILE: %v", err)
+	}
+}
+
+func TestEnvFileRejectsBadLines(t *testing.T) {
+	path := t.TempDir() + "/bad.env"
+	if err := os.WriteFile(path, []byte("JUSTAKEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse([]string{"--env-file=" + path}, env(nil)); err == nil || !strings.Contains(err.Error(), ":1:") {
+		t.Errorf("err = %v, want a line number", err)
+	}
+}
+
+func TestKubeRequestsAreNotInferred(t *testing.T) {
+	c, err := Parse(nil, env(map[string]string{"GVX_RUNNER_URL": "https://github.com/o/r", "GVX_RUNNER_NAME": "n", "GITHUB_TOKEN": "t"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k := c.KubeOptions(); k.CPURequest != "" || k.MemoryRequest != "" {
+		t.Errorf("requests = %q/%q, want empty unless set", k.CPURequest, k.MemoryRequest)
 	}
 }

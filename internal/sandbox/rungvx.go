@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -46,6 +47,9 @@ type Launcher struct {
 
 // NewLauncher returns a Launcher for opts.
 func NewLauncher(opts Options, logger *slog.Logger) *Launcher {
+	if err := bindChildrenToController(); err != nil {
+		logger.Warn("Sandboxes may outlive the controller", slog.Any("error", err))
+	}
 	if opts.StopTimeout <= 0 {
 		opts.StopTimeout = 10 * time.Second
 	}
@@ -121,27 +125,75 @@ func (o Options) entryScript() string {
 // Env returns the environment of one rungvx process. It is minimal so controller
 // secrets never reach the guest.
 //
-// The layer cache is selected through XDG_CACHE_HOME (rungvx keeps it in
-// $XDG_CACHE_HOME/gvx) because rungvx v0.28 run ignores -cache-dir for layers.
+// The layer cache is selected through the variable that rungvx derives its default
+// cache from: XDG_CACHE_HOME on Linux (rungvx keeps $XDG_CACHE_HOME/gvx) and
+// LOCALAPPDATA on Windows (%LOCALAPPDATA%\gvx\cache). rungvx v0.28 run ignores
+// -cache-dir for layers (gfire-sigs/gvx#297).
 func (o Options) Env(jit string, base []string) []string {
+	return o.EnvFor(goos, jit, base)
+}
+
+// EnvFor is Env for a sandbox host running targetOS, such as a Linux runner Pod
+// created by a controller on another OS.
+func (o Options) EnvFor(targetOS, jit string, base []string) []string {
+	cacheVar := cacheEnvFor(targetOS)
 	var env []string
 	if jit != "" {
 		env = append(env, JITConfigEnv+"="+jit)
 	}
 	if o.CacheDir != "" {
-		env = append(env, "XDG_CACHE_HOME="+o.CacheDir)
+		env = append(env, cacheVar+"="+o.CacheDir)
 	}
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
-		switch {
-		case k == "XDG_CACHE_HOME" && o.CacheDir != "":
-		case k == "PATH", k == "HOME", k == "USER", k == "TMPDIR", k == "XDG_CACHE_HOME",
-			k == "SSL_CERT_FILE", k == "SSL_CERT_DIR", k == "HTTP_PROXY", k == "HTTPS_PROXY", k == "NO_PROXY",
-			strings.HasPrefix(k, "GVX_") && !strings.HasPrefix(k, "GVX_RUNNER_"):
+		if o.CacheDir != "" && sameEnvKey(k, cacheVar) {
+			continue
+		}
+		if keepEnv(k) {
 			env = append(env, kv)
 		}
 	}
 	return env
+}
+
+// goos is the target OS of the environment rules; tests override it.
+var goos = runtime.GOOS
+
+func cacheEnvFor(os string) string {
+	if os == "windows" {
+		return "LOCALAPPDATA"
+	}
+	return "XDG_CACHE_HOME"
+}
+
+// keptEnv lists the variables rungvx may need. Windows adds the variables that
+// Winsock, the TLS stack, and process creation read.
+var keptEnv = map[string][]string{
+	"": {"PATH", "HOME", "USER", "TMPDIR", "XDG_CACHE_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"},
+	"windows": {"SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE",
+		"LOCALAPPDATA", "APPDATA", "ProgramData", "ProgramFiles", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"},
+}
+
+func keepEnv(k string) bool {
+	if strings.HasPrefix(strings.ToUpper(k), "GVX_") {
+		return !strings.HasPrefix(strings.ToUpper(k), "GVX_RUNNER_")
+	}
+	for _, list := range [][]string{keptEnv[""], keptEnv[goos]} {
+		for _, want := range list {
+			if sameEnvKey(k, want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sameEnvKey compares variable names the way the OS does: Windows ignores case.
+func sameEnvKey(a, b string) bool {
+	if goos == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // Start launches one runner sandbox. The sandbox ends when the runner finishes its job,
@@ -214,7 +266,10 @@ func pipeLogs(r io.Reader, logger *slog.Logger) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		line := sc.Text()
+		line := strings.TrimRight(sc.Text(), "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
 		// The actions-runner image prints its internal trace to stdout; keep only
 		// the console lines (connected, running job, job result) at info level.
 		if strings.HasPrefix(line, "[RUNNER ") || strings.HasPrefix(line, "[WORKER ") {

@@ -221,7 +221,7 @@ func (l *KubeLauncher) podSpec(podName, runnerName string, labels map[string]str
 		{"name": JITConfigEnv, "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": podName, "key": jitSecretKey}}},
 		{"name": "HOME", "value": "/tmp"},
 	}
-	for _, kv := range l.opts.Env("", nil) {
+	for _, kv := range l.opts.EnvFor("linux", "", nil) {
 		k, v, _ := strings.Cut(kv, "=")
 		env = append(env, map[string]any{"name": k, "value": v})
 	}

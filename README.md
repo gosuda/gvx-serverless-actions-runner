@@ -19,7 +19,7 @@ gvx runs unmodified Linux containers on a memory-safe Go kernel derived from gVi
 - **No inbound traffic**: the controller registers a [runner scale set](https://github.com/actions/scaleset) and long-polls GitHub. It needs no public endpoint, webhook, or ingress.
 - **One job, one sandbox**: each runner gets a just-in-time (JIT) configuration, runs exactly one job, and is deregistered. No state leaks between jobs.
 - **Unprivileged**: the controller and `rungvx` run as a normal user. On Kubernetes, Pods run as non-root with every capability dropped and the `RuntimeDefault` seccomp profile.
-- **Four deployment targets**: a hardened systemd unit, a macOS launchd agent (Apple Silicon), a multi-arch container image, and a Helm chart.
+- **Five deployment targets**: a hardened systemd unit, a Windows service, a macOS launchd agent (Apple Silicon), a multi-arch container image, and a Helm chart.
 
 ## Why this project?
 
@@ -33,7 +33,7 @@ It gives every job its own kernel and scales to zero, without root, a Docker dae
 | Privileges | Host user | Docker socket (root-equivalent) or privileged dind | Privileged for dind mode | **Non-root, no capabilities, `RuntimeDefault` seccomp** (AppArmor unconfined) |
 | Inbound traffic | None | None | None | None |
 | Footprint | One service | One container | Controller, listeners, CRDs | **One binary**; the controller requests 64 MiB |
-| Hosts | Linux, macOS, Windows | Linux | Kubernetes | Linux (`amd64`, `arm64`) and Apple Silicon macOS (`linux/arm64` jobs) |
+| Hosts | Linux, macOS, Windows | Linux | Kubernetes | Linux (`amd64`, `arm64`), Windows (`linux/amd64` or `linux/arm64` jobs), Apple Silicon macOS (`linux/arm64` jobs) |
 | Kernel isolation on Kubernetes | Not applicable | Not applicable | Needs `runsc` or Kata on nodes and a `RuntimeClass` | **Plain Pods on any cluster**, no node changes |
 
 What that buys you:
@@ -42,7 +42,7 @@ What that buys you:
 2. **A sandbox boundary without privileges.** No Docker socket, `--privileged`, or `/dev/kvm`. For untrusted code, such as pull requests to a public repository, the attack surface is much smaller than a stock runner or a shared host kernel.
 3. **gVisor isolation on any cluster.** ARC needs a cluster admin to install `runsc` on every node for the same boundary. Here it works with ordinary non-root Pods.
 4. **Per-job limits built in.** Every sandbox has its own CPU and memory cap and a disk-backed ephemeral `_work` volume, also in `local` mode.
-5. **One code base for four targets.** The same controller and flags drive systemd, launchd, `docker run`, and Helm. On Apple Silicon, gvx uses Hypervisor.framework, so a Mac becomes a `linux/arm64` runner pool without Docker Desktop or a Linux VM.
+5. **One code base for five targets.** The same controller and flags drive systemd, a Windows service, launchd, `docker run`, and Helm. On Windows, gvx uses the Windows Hypervisor Platform, and on Apple Silicon, Hypervisor.framework. So a Windows PC or a Mac becomes a Linux runner pool without Docker Desktop, WSL2, or a Linux VM.
 
 It fits best when you want to **run untrusted or public-repository CI safely on hosts or clusters you already have, with nothing running while idle**. If raw build speed or `container:` jobs matter most today, use ARC (optionally with a gVisor `RuntimeClass`).
 
@@ -110,6 +110,26 @@ journalctl -fu gvx-actions-runner@linux
 
 The unit runs without capabilities, with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, and `PrivateDevices`. The layer cache lives in `/var/cache/gvx-actions-runner` and is shared by every instance. On stop, the controller gets `SIGTERM` first so it can stop its sandboxes and deregister their runners.
 
+### Windows service
+
+On Windows 10 2004+ or Windows 11, gvx runs Linux jobs on the Windows Hypervisor Platform (`whpx`). It needs no WSL2, Docker Desktop, or Hyper-V VM. Run these commands from an elevated PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/gosuda/gvx-serverless-actions-runner/main/scripts/install-windows.ps1 -OutFile install-windows.ps1
+.\install-windows.ps1 -Name gvx-win -EnableHypervisorPlatform   # restart Windows once if it enables the feature
+notepad $env:ProgramData\gvx-actions-runner\gvx-win.env        # set GVX_RUNNER_URL and credentials
+Start-Service gvx-actions-runner-gvx-win
+Get-Content -Wait $env:ProgramData\gvx-actions-runner\logs\gvx-win.log
+```
+
+[`scripts/install-windows.ps1`](scripts/install-windows.ps1) verifies both downloads against `SHA256SUMS` and installs them into `%ProgramFiles%\gvx-actions-runner`. It creates the service `gvx-actions-runner-<name>`, which:
+
+- runs as the virtual account `NT SERVICE\gvx-actions-runner-<name>`, not LocalSystem;
+- starts automatically (delayed) and restarts on failure through SCM recovery actions;
+- reads `%ProgramData%\gvx-actions-runner\<name>.env`, which only Administrators, SYSTEM, and the service account can read.
+
+On Stop or Shutdown, the controller stops its sandboxes and deregisters their runners. The controller also holds every `rungvx` child in a kill-on-close Job Object, so no sandbox outlives it. Remove the service with `-Uninstall`, and add `-Purge` to delete its data too.
+
 ### macOS (launchd)
 
 On an Apple Silicon Mac, gvx runs `linux/arm64` jobs on Hypervisor.framework (`hvf`) as your user. It needs no sudo, Docker Desktop, or Linux VM.
@@ -158,7 +178,7 @@ The default `backend: kubernetes` creates one Pod and one JIT Secret per job. Th
 | `backend` | `kubernetes` | `kubernetes` (Pod per job) or `local` (sandboxes inside the controller Pod) |
 | `runner.memory` / `runner.cpus` | `4g` / `2` | Limits inside each sandbox |
 | `runner.workDiskSize` | `20g` | Disk-backed ephemeral `_work` volume; empty keeps `_work` in memory |
-| `runnerPod.resources` | 2 CPU, 4 GiB requests | Requests and limits of runner Pods |
+| `runnerPod.resources` | requests 100m CPU and 256 MiB; limits 2 CPU and 5 GiB | Small requests keep node reservations low; limits cap each runner Pod |
 | `runnerPod.cacheHostPath` | `/var/cache/gvx-actions-runner-pods` | Node directory that keeps the layer cache warm; empty uses an `emptyDir` |
 | `runnerPod.nodeSelector` / `tolerations` | | Placement of runner Pods |
 | `metrics.service.enabled` / `metrics.serviceMonitor.enabled` | `false` | Expose `/metrics` |
@@ -190,6 +210,8 @@ Every flag has an environment variable: upper-case the flag name, replace `-` wi
 | `--delete-scale-set-on-exit` | `false` | Remove the scale set on shutdown |
 | `--health-addr` | | Serve `/healthz`, `/readyz`, and `/metrics` |
 | `--log-level` / `--log-format` | `info` / `text` | Logging |
+| `--log-file` | stderr | Append logs to a file (used by the Windows service) |
+| `--env-file` | | Read `KEY=VALUE` defaults from a file; process variables and flags win |
 
 Run `gvx-actions-runner -h` for the `--kube-*` flags of the Kubernetes backend.
 
@@ -237,6 +259,7 @@ The repository's [`e2e`](.github/workflows/e2e.yml) workflow runs three parallel
 | systemd, `local` backend | Intel Xeon E5-2670 v2, Ubuntu 26.04 | 3 of 3 passed | about 13 s | 0 sandboxes, 0 `rungvx` processes |
 | Helm, `kubernetes` backend | k3s v1.36, containerd 2.3, same node | 3 of 3 passed | about 2 min 40 s with an empty node cache | Controller Pod only; no runner Pods or JIT Secrets |
 | launchd, `local` backend (`hvf`) | Apple M4 Max, macOS 26 | 3 of 3 passed (`maxRunners: 2`) | about 11 s | 0 sandboxes |
+| Windows service, `local` backend (`whpx`) | AMD EPYC 4585PX, Windows 11 Pro build 26300 (QEMU VM with nested virtualization) | 3 of 3 passed (`maxRunners: 2`) | about 16 s | 0 sandboxes; SCM stop in 1.6 s |
 
 The Kubernetes cold start includes three Pods compiling the runner image into an empty `cacheHostPath` at once. Later Pods on the same node start in seconds.
 

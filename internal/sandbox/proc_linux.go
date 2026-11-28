@@ -17,3 +17,7 @@ func signalGroup(cmd *exec.Cmd, sig syscall.Signal) {
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, sig)
 }
+
+// bindChildrenToController is a no-op on Linux, where Pdeathsig already ends each
+// sandbox with the controller.
+func bindChildrenToController() error { return nil }

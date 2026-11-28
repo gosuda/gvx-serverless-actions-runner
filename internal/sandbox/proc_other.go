@@ -19,3 +19,7 @@ func signalGroup(cmd *exec.Cmd, sig syscall.Signal) {
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, sig)
 }
+
+// bindChildrenToController is a no-op: launchd and the shell stop the process
+// group of the controller.
+func bindChildrenToController() error { return nil }

@@ -34,6 +34,9 @@ func TestArgsWithoutWorkDiskSkipChown(t *testing.T) {
 }
 
 func TestEnvDropsControllerSecrets(t *testing.T) {
+	old := goos
+	goos = "linux"
+	t.Cleanup(func() { goos = old })
 	base := []string{"PATH=/bin", "HOME=/h", "GITHUB_TOKEN=secret", "GVX_RUNNER_TOKEN=secret", "GVX_DEBUG_LOG=1", "XDG_CACHE_HOME=/old", "AWS_SECRET_ACCESS_KEY=x"}
 	env := Options{CacheDir: "/cache"}.Env("jit", base)
 	want := []string{JITConfigEnv + "=jit", "XDG_CACHE_HOME=/cache", "PATH=/bin", "HOME=/h", "GVX_DEBUG_LOG=1"}
@@ -78,5 +81,21 @@ func TestPodSpecIsUnprivileged(t *testing.T) {
 	}
 	if _, ok := spec["initContainers"]; ok {
 		t.Error("emptyDir cache needs no init container")
+	}
+}
+
+func TestEnvOnWindowsKeepsSystemVariablesAndUsesLocalAppData(t *testing.T) {
+	old := goos
+	goos = "windows"
+	t.Cleanup(func() { goos = old })
+	base := []string{`Path=C:\Windows`, `SystemRoot=C:\Windows`, `LOCALAPPDATA=C:\Users\a\AppData\Local`, `TEMP=C:\t`, "GITHUB_TOKEN=secret", "gvx_runner_token=secret"}
+	env := Options{CacheDir: `C:\cache`}.Env("jit", base)
+	want := []string{JITConfigEnv + "=jit", `LOCALAPPDATA=C:\cache`, `Path=C:\Windows`, `SystemRoot=C:\Windows`, `TEMP=C:\t`}
+	if !slices.Equal(env, want) {
+		t.Errorf("env = %v, want %v", env, want)
+	}
+	// Runner Pods are Linux even when the controller is not.
+	if pod := (Options{CacheDir: KubeCacheDir}).EnvFor("linux", "", nil); !slices.Equal(pod, []string{"XDG_CACHE_HOME=" + KubeCacheDir}) {
+		t.Errorf("pod env = %v", pod)
 	}
 }

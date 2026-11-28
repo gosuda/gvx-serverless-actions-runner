@@ -47,11 +47,16 @@ runner:
 
 # Runner Pods (backend: kubernetes).
 runnerPod:
+  # Requests stay small so a runner Pod reserves little of a node; limits cap it.
+  # Keep requests set: with limits alone, Kubernetes copies the limits into requests.
+  # The memory limit leaves headroom above runner.memory for the gvx kernel.
   resources:
     requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
       cpu: "2"
-      memory: 4Gi
-    limits: {}
+      memory: 5Gi
   # Node directory that keeps the gvx layer cache warm across runner Pods.
   # Empty uses an emptyDir, so each job pulls and compiles the runner image (about 1 minute).
   # Keep it apart from the systemd cache (/var/cache/gvx-actions-runner) on shared hosts.

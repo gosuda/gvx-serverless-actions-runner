@@ -41,6 +41,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "gvx-actions-runner: %v\n", err)
 		os.Exit(2)
 	}
+	if handled, err := runAsService(func(ctx context.Context) error { return run(ctx, cfg) }); handled {
+		if err != nil {
+			cfg.Logger().Error("Controller stopped", slog.Any("error", err))
+			os.Exit(1)
+		}
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, cfg); err != nil {

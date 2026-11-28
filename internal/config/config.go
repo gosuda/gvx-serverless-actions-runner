@@ -6,11 +6,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -86,6 +88,7 @@ type Config struct {
 	HealthAddr string
 	LogLevel   string
 	LogFormat  string
+	LogFile    string
 }
 
 // Parse reads flags from args, falling back to environment variables from getenv.
@@ -128,8 +131,8 @@ func Parse(args []string, getenv func(string) string) (*Config, error) {
 	fs.StringVar(&c.KubeNamespace, "kube-namespace", "", "namespace of runner Pods (defaults to the controller's namespace)")
 	fs.StringVar(&c.KubeImage, "kube-image", "", "image of runner Pods; it must contain rungvx (defaults to the controller image)")
 	fs.StringVar(&c.KubeServiceAccount, "kube-service-account", "", "service account of runner Pods (its token is never mounted)")
-	fs.StringVar(&c.KubeCPURequest, "kube-cpu-request", "", "CPU request of runner Pods (defaults to --runner-cpus)")
-	fs.StringVar(&c.KubeMemoryRequest, "kube-memory-request", "", "memory request of runner Pods (defaults to --runner-memory)")
+	fs.StringVar(&c.KubeCPURequest, "kube-cpu-request", "", "CPU request of runner Pods (empty: Kubernetes copies the limit, or sets none)")
+	fs.StringVar(&c.KubeMemoryRequest, "kube-memory-request", "", "memory request of runner Pods (empty: Kubernetes copies the limit, or sets none)")
 	fs.StringVar(&c.KubeCPULimit, "kube-cpu-limit", "", "CPU limit of runner Pods")
 	fs.StringVar(&c.KubeMemoryLimit, "kube-memory-limit", "", "memory limit of runner Pods")
 	fs.StringVar(&nodeSelector, "kube-node-selector", "", "comma-separated key=value node selector of runner Pods")
@@ -143,7 +146,18 @@ func Parse(args []string, getenv func(string) string) (*Config, error) {
 	fs.StringVar(&c.HealthAddr, "health-addr", "", "listen address of /healthz, /readyz and /metrics (empty disables)")
 	fs.StringVar(&c.LogLevel, "log-level", "info", "log level: debug, info, warn, error")
 	fs.StringVar(&c.LogFormat, "log-format", "text", "log format: text or json")
+	fs.StringVar(&c.LogFile, "log-file", "", "append logs to this file instead of stderr (Windows services)")
+	var envFile string
+	fs.StringVar(&envFile, "env-file", "", "KEY=VALUE file read before the environment; process variables and flags win")
 
+	path := envFileArg(args, getenv)
+	if path != "" {
+		file, err := readEnvFile(path)
+		if err != nil {
+			return nil, err
+		}
+		getenv = layered(getenv, file)
+	}
 	if err := applyEnv(fs, getenv); err != nil {
 		return nil, err
 	}
@@ -286,17 +300,86 @@ func (c *Config) ScaleSetLabels() []scaleset.Label {
 	return labels
 }
 
-// Logger builds the structured logger.
+var (
+	logOnce sync.Once
+	logOut  io.Writer = os.Stderr
+)
+
+// Logger builds the structured logger. With --log-file, every logger appends to the
+// same file; if the file cannot be opened, logs stay on stderr.
 func (c *Config) Logger() *slog.Logger {
 	var lvl slog.Level
 	if err := lvl.UnmarshalText([]byte(c.LogLevel)); err != nil {
 		lvl = slog.LevelInfo
 	}
+	logOnce.Do(func() {
+		if c.LogFile == "" {
+			return
+		}
+		f, err := os.OpenFile(c.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gvx-actions-runner: open log file: %v\n", err)
+			return
+		}
+		logOut = f
+	})
 	opts := &slog.HandlerOptions{Level: lvl}
 	if c.LogFormat == "json" {
-		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+		return slog.New(slog.NewJSONHandler(logOut, opts))
 	}
-	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+	return slog.New(slog.NewTextHandler(logOut, opts))
+}
+
+// envFileArg finds --env-file before flag parsing so the file can feed defaults.
+func envFileArg(args []string, getenv func(string) string) string {
+	for i, a := range args {
+		for _, name := range []string{"-env-file", "--env-file"} {
+			if a == name && i+1 < len(args) {
+				return args[i+1]
+			}
+			if v, ok := strings.CutPrefix(a, name+"="); ok {
+				return v
+			}
+		}
+	}
+	return getenv(EnvPrefix + "ENV_FILE")
+}
+
+// readEnvFile parses KEY=VALUE lines. Blank lines, # comments, an optional
+// "export " prefix, and matching outer quotes are accepted, as in systemd and Docker.
+func readEnvFile(path string) (map[string]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read env file: %w", err)
+	}
+	out := map[string]string{}
+	for n, line := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "\ufeff"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("%s:%d: want KEY=VALUE", path, n+1)
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = v[1 : len(v)-1]
+		}
+		out[strings.TrimSpace(k)] = v
+	}
+	return out, nil
+}
+
+// layered returns getenv, falling back to the env file for unset variables.
+func layered(getenv func(string) string, file map[string]string) func(string) string {
+	return func(k string) string {
+		if v := getenv(k); v != "" {
+			return v
+		}
+		return file[k]
+	}
 }
 
 // SandboxOptions returns the rungvx settings shared by both backends.
@@ -322,19 +405,12 @@ func (c *Config) SandboxOptions() sandbox.Options {
 
 // KubeOptions returns the runner Pod settings.
 func (c *Config) KubeOptions() sandbox.KubeOptions {
-	cpuReq, memReq := c.KubeCPURequest, c.KubeMemoryRequest
-	if cpuReq == "" {
-		cpuReq = c.RunnerCPUs
-	}
-	if memReq == "" && c.RunnerMemory != "" {
-		memReq = kubeQuantity(c.RunnerMemory)
-	}
 	return sandbox.KubeOptions{
 		Namespace:       c.KubeNamespace,
 		Image:           c.KubeImage,
 		ServiceAccount:  c.KubeServiceAccount,
-		CPURequest:      cpuReq,
-		MemoryRequest:   memReq,
+		CPURequest:      c.KubeCPURequest,
+		MemoryRequest:   c.KubeMemoryRequest,
 		CPULimit:        c.KubeCPULimit,
 		MemoryLimit:     c.KubeMemoryLimit,
 		NodeSelector:    c.KubeNodeSelector,
