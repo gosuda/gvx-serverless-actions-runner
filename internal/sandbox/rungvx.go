@@ -214,6 +214,13 @@ func pipeLogs(r io.Reader, logger *slog.Logger) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		logger.Info(sc.Text())
+		line := sc.Text()
+		// The actions-runner image prints its internal trace to stdout; keep only
+		// the console lines (connected, running job, job result) at info level.
+		if strings.HasPrefix(line, "[RUNNER ") || strings.HasPrefix(line, "[WORKER ") {
+			logger.Debug(line)
+			continue
+		}
+		logger.Info(line)
 	}
 }
