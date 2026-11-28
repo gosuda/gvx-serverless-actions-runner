@@ -54,7 +54,8 @@ runnerPod:
     limits: {}
   # Node directory that keeps the gvx layer cache warm across runner Pods.
   # Empty uses an emptyDir, so each job pulls and compiles the runner image (about 1 minute).
-  cacheHostPath: /var/cache/gvx-actions-runner
+  # Keep it apart from the systemd cache (/var/cache/gvx-actions-runner) on shared hosts.
+  cacheHostPath: /var/cache/gvx-actions-runner-pods
   nodeSelector: {}
   tolerations: []
   priorityClassName: ""
@@ -78,7 +79,7 @@ priorityClassName: ""
 cache:
   # emptyDir, hostPath, or pvc
   type: emptyDir
-  hostPath: /var/cache/gvx-actions-runner
+  hostPath: /var/cache/gvx-actions-runner-pods
   pvc:
     storageClassName: ""
     size: 20Gi

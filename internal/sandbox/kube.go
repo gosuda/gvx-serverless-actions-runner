@@ -176,7 +176,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 		switch st.phase {
 		case "Succeeded", "Failed":
 			if st.phase == "Failed" {
-				h.err = fmt.Errorf("pod failed: %s", st.reason)
+				h.err = fmt.Errorf("pod failed: %s: %s", st.reason, l.api.podLogTail(ctx, ns, h.name))
 			}
 			_ = l.api.deletePod(context.WithoutCancel(ctx), ns, h.name, 0)
 			return
@@ -242,7 +242,8 @@ func (l *KubeLauncher) podSpec(podName, runnerName string, labels map[string]str
 		initContainers = append(initContainers, map[string]any{
 			"name":    "cache-owner",
 			"image":   l.kopts.Image,
-			"command": []string{"/bin/chown", fmt.Sprintf("%d:%d", runnerUID, runnerUID), KubeCacheDir},
+			// Only entries with another owner are touched, so a warm cache costs one walk.
+			"command": []string{"/bin/sh", "-c", fmt.Sprintf("find %s ! -user %d -exec chown %d:%d {} +", KubeCacheDir, runnerUID, runnerUID, runnerUID)},
 			"securityContext": map[string]any{
 				"runAsUser": 0, "runAsNonRoot": false, "allowPrivilegeEscalation": false,
 				"capabilities":   map[string]any{"drop": []string{"ALL"}, "add": []string{"CHOWN"}},
@@ -399,7 +400,7 @@ func (k *kubeAPI) send(ctx context.Context, method, path, contentType string, bo
 		return nil, fmt.Errorf("read service account token: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "application/json, */*")
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -449,6 +450,15 @@ func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, err
 		}
 	}
 	return st, nil
+}
+
+// podLogTail returns the last lines of the runner container log for error reports.
+func (k *kubeAPI) podLogTail(ctx context.Context, ns, name string) string {
+	b, err := k.send(ctx, http.MethodGet, "/api/v1/namespaces/"+ns+"/pods/"+name+"/log?container=runner&tailLines=5", "", nil)
+	if err != nil {
+		return "log unavailable: " + err.Error()
+	}
+	return strings.Join(strings.Fields(strings.TrimSpace(string(b))), " ")
 }
 
 func (k *kubeAPI) deletePod(ctx context.Context, ns, name string, grace int64) error {
