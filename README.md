@@ -19,7 +19,7 @@ gvx runs unmodified Linux containers on a memory-safe Go kernel derived from gVi
 - **No inbound traffic**: the controller registers a [runner scale set](https://github.com/actions/scaleset) and long-polls GitHub. It needs no public endpoint, webhook, or ingress.
 - **One job, one sandbox**: each runner gets a just-in-time (JIT) configuration, runs exactly one job, and is deregistered. No state leaks between jobs.
 - **Unprivileged**: the controller and `rungvx` run as a normal user. On Kubernetes, Pods run as non-root with every capability dropped and the `RuntimeDefault` seccomp profile.
-- **Three deployment targets**: a hardened systemd unit, a multi-arch container image, and a Helm chart.
+- **Four deployment targets**: a hardened systemd unit, a macOS launchd agent (Apple Silicon), a multi-arch container image, and a Helm chart.
 
 ## Why this project?
 
@@ -33,6 +33,7 @@ It gives every job its own kernel and scales to zero, without root, a Docker dae
 | Privileges | Host user | Docker socket (root-equivalent) or privileged dind | Privileged for dind mode | **Non-root, no capabilities, `RuntimeDefault` seccomp** (AppArmor unconfined) |
 | Inbound traffic | None | None | None | None |
 | Footprint | One service | One container | Controller, listeners, CRDs | **One binary**; the controller requests 64 MiB |
+| Hosts | Linux, macOS, Windows | Linux | Kubernetes | Linux (`amd64`, `arm64`) and Apple Silicon macOS (`linux/arm64` jobs) |
 | Kernel isolation on Kubernetes | Not applicable | Not applicable | Needs `runsc` or Kata on nodes and a `RuntimeClass` | **Plain Pods on any cluster**, no node changes |
 
 What that buys you:
@@ -41,7 +42,7 @@ What that buys you:
 2. **A sandbox boundary without privileges.** No Docker socket, `--privileged`, or `/dev/kvm`. For untrusted code, such as pull requests to a public repository, the attack surface is much smaller than a stock runner or a shared host kernel.
 3. **gVisor isolation on any cluster.** ARC needs a cluster admin to install `runsc` on every node for the same boundary. Here it works with ordinary non-root Pods.
 4. **Per-job limits built in.** Every sandbox has its own CPU and memory cap and a disk-backed ephemeral `_work` volume, also in `local` mode.
-5. **One code base for three targets.** The same controller and flags drive systemd, `docker run`, and Helm.
+5. **One code base for four targets.** The same controller and flags drive systemd, launchd, `docker run`, and Helm. On Apple Silicon, gvx uses Hypervisor.framework, so a Mac becomes a `linux/arm64` runner pool without Docker Desktop or a Linux VM.
 
 It fits best when you want to **run untrusted or public-repository CI safely on hosts or clusters you already have, with nothing running while idle**. If raw build speed or `container:` jobs matter most today, use ARC (optionally with a gVisor `RuntimeClass`).
 
@@ -108,6 +109,19 @@ journalctl -fu gvx-actions-runner@linux
 ```
 
 The unit runs without capabilities, with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, and `PrivateDevices`. The layer cache lives in `/var/cache/gvx-actions-runner` and is shared by every instance. On stop, the controller gets `SIGTERM` first so it can stop its sandboxes and deregister their runners.
+
+### macOS (launchd)
+
+On an Apple Silicon Mac, gvx runs `linux/arm64` jobs on Hypervisor.framework (`hvf`) as your user. It needs no sudo, Docker Desktop, or Linux VM.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gosuda/gvx-serverless-actions-runner/main/scripts/install-macos.sh | sh -s -- --name gvx-mac
+$EDITOR ~/.config/gvx-actions-runner/gvx-mac.env    # set GVX_RUNNER_URL and credentials
+launchctl kickstart -k gui/$(id -u)/dev.gosuda.gvx-actions-runner.gvx-mac
+tail -f ~/Library/Logs/gvx-actions-runner/gvx-mac.log
+```
+
+`scripts/install-macos.sh` installs `rungvx` and `gvx-actions-runner` into `~/.local/bin` and writes the env file (mode 0600). It then loads the LaunchAgent [`dev.gosuda.gvx-actions-runner.plist`](deploy/launchd/dev.gosuda.gvx-actions-runner.plist) into the `gui/<uid>` domain, or into `user/<uid>` without a login session. launchd restarts the controller when it crashes and sends `SIGTERM` on stop, so it can stop its sandboxes and deregister their runners. Remove it with `--uninstall`.
 
 ### Container
 
@@ -211,16 +225,20 @@ A job sees the stock `ghcr.io/actions/actions-runner` image: Ubuntu, user `runne
 - **AppArmor**: Ubuntu and Debian hosts need `apparmor=unconfined` for the container or Pod (see [Container](#container)).
 - **Same architecture only**: guests must match the host CPU (`linux/amd64` or `linux/arm64`).
 - **One controller per scale set**: a scale set has one message session, so run one replica per scale set.
+- **Nested gvx**: the container image inside a gvx-based Docker engine on macOS (gvx `hvf` outside, `systrap` inside) needs [gfire-sigs/gvx#298](https://github.com/gfire-sigs/gvx/pull/298). Without it, the inner `rungvx` stops with `SIGILL` at startup.
 - **Maturity**: ARC is the official and widely deployed option. This project is new.
 
 ## Verified
 
-The repository's [`e2e`](.github/workflows/e2e.yml) workflow runs three parallel jobs (checkout, `setup-go`, `go test`, outbound HTTPS) on a deployed scale set. Results on an Intel Xeon (Ubuntu 26.04, kernel 7.0, k3s v1.36):
+The repository's [`e2e`](.github/workflows/e2e.yml) workflow runs three parallel jobs on a deployed scale set: checkout, `setup-go`, `go test` of this repository, and outbound HTTPS. Every target ran against `github.com` on 2026-11-28:
 
-| Target | Result | Queue to running | Idle state after the run |
-| :--- | :--- | :--- | :--- |
-| systemd, `local` backend | 3 of 3 passed | about 13 s | 0 sandboxes, 0 `rungvx` processes |
-| Helm, `kubernetes` backend | see [Kubernetes test](#kubernetes-test) | | |
+| Target | Host | Result | Queue to running | State after the run |
+| :--- | :--- | :--- | :--- | :--- |
+| systemd, `local` backend | Intel Xeon E5-2670 v2, Ubuntu 26.04 | 3 of 3 passed | about 13 s | 0 sandboxes, 0 `rungvx` processes |
+| Helm, `kubernetes` backend | k3s v1.36, containerd 2.3, same node | 3 of 3 passed | about 2 min 40 s with an empty node cache | Controller Pod only; no runner Pods or JIT Secrets |
+| launchd, `local` backend (`hvf`) | Apple M4 Max, macOS 26 | 3 of 3 passed (`maxRunners: 2`) | about 11 s | 0 sandboxes |
+
+The Kubernetes cold start includes three Pods compiling the runner image into an empty `cacheHostPath` at once. Later Pods on the same node start in seconds.
 
 ## Contributing
 

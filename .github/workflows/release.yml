@@ -25,10 +25,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for arch in amd64 arm64; do
-            out="gvx-actions-runner-${VERSION}-linux-${arch}"
+          for target in linux/amd64 linux/arm64 darwin/arm64; do
+            os=${target%/*} arch=${target#*/}
+            out="gvx-actions-runner-${VERSION}-${os}-${arch}"
             mkdir -p "build/${out}"
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
               -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA}" \
               -o "build/${out}/gvx-actions-runner" ./cmd/gvx-actions-runner
             cp LICENSE README.md "build/${out}/"

@@ -36,6 +36,8 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - run: CGO_ENABLED=0 go build -o /dev/null ./cmd/gvx-actions-runner
+      - name: Cross-build darwin/arm64 (launchd)
+        run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/gvx-actions-runner
 
   helm:
     runs-on: depot-ubuntu-24.04
@@ -61,6 +63,8 @@ jobs:
         with:
           persist-credentials: false
       - run: shellcheck scripts/*.sh
+      - name: Validate the launchd plist
+        run: python3 -c "import plistlib,sys; plistlib.load(open(sys.argv[1],'rb'))" deploy/launchd/dev.gosuda.gvx-actions-runner.plist
       - run: systemd-analyze verify --man=no deploy/systemd/gvx-actions-runner@.service 2>&1 | grep -v "Failed to load environment files" || true
 
   image:

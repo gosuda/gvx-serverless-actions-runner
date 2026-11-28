@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent template for one scale set. scripts/install-macos.sh replaces
+  @NAME@, @PREFIX@, @CONFIG@, and @LOGS@, and installs it as
+  ~/Library/LaunchAgents/dev.gosuda.gvx-actions-runner.@NAME@.plist.
+  The controller reads @CONFIG@/@NAME@.env, the same format as the systemd unit.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.gosuda.gvx-actions-runner.@NAME@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -a; . "@CONFIG@/@NAME@.env"; set +a; exec "@PREFIX@/gvx-actions-runner"</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>@PREFIX@:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>GVX_RUNNER_RUNGVX</key>
+    <string>@PREFIX@/rungvx</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <!-- The controller stops its sandboxes and deregisters runners on SIGTERM. -->
+  <key>ExitTimeOut</key>
+  <integer>90</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>@LOGS@/@NAME@.log</string>
+  <key>StandardErrorPath</key>
+  <string>@LOGS@/@NAME@.log</string>
+</dict>
+</plist>
