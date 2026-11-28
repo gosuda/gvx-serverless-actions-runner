@@ -21,6 +21,30 @@ gvx runs unmodified Linux containers on a memory-safe Go kernel derived from gVi
 - **Unprivileged**: the controller and `rungvx` run as a normal user. On Kubernetes, Pods run as non-root with every capability dropped and the `RuntimeDefault` seccomp profile.
 - **Three deployment targets**: a hardened systemd unit, a multi-arch container image, and a Helm chart.
 
+## Why this project?
+
+It gives every job its own kernel and scales to zero, without root, a Docker daemon, KVM, or a Kubernetes dependency. In exchange, it pays in raw speed and in Docker-based job support (see [Trade-offs](#trade-offs)).
+
+| | Stock runner (`svc.sh`) | Docker-based runner | [ARC](https://github.com/actions/actions-runner-controller) (scale sets) | **gvx-serverless-actions-runner** |
+| :--- | :--- | :--- | :--- | :--- |
+| Job isolation | Host user; state carries over between jobs | Shares the host kernel | Pod; shares the node kernel | **Own gVisor kernel per job** |
+| Ephemeral JIT runners | Persistent by default | Depends on setup | Yes | Yes (same scale set API) |
+| Autoscaling and scale to zero | No, always on | Needs extra tooling | Yes, **requires Kubernetes** | Yes, **also on one systemd host or one container** |
+| Privileges | Host user | Docker socket (root-equivalent) or privileged dind | Privileged for dind mode | **Non-root, no capabilities, `RuntimeDefault` seccomp** (AppArmor unconfined) |
+| Inbound traffic | None | None | None | None |
+| Footprint | One service | One container | Controller, listeners, CRDs | **One binary**; the controller requests 64 MiB |
+| Kernel isolation on Kubernetes | Not applicable | Not applicable | Needs `runsc` or Kata on nodes and a `RuntimeClass` | **Plain Pods on any cluster**, no node changes |
+
+What that buys you:
+
+1. **ARC-style autoscaling without Kubernetes.** A single host gets scale set long polling, one JIT runner per job, and scale to zero. In the [verified run](#verified), three parallel jobs ran and the host went back to zero sandboxes and zero `rungvx` processes.
+2. **A sandbox boundary without privileges.** No Docker socket, `--privileged`, or `/dev/kvm`. For untrusted code, such as pull requests to a public repository, the attack surface is much smaller than a stock runner or a shared host kernel.
+3. **gVisor isolation on any cluster.** ARC needs a cluster admin to install `runsc` on every node for the same boundary. Here it works with ordinary non-root Pods.
+4. **Per-job limits built in.** Every sandbox has its own CPU and memory cap and a disk-backed ephemeral `_work` volume, also in `local` mode.
+5. **One code base for three targets.** The same controller and flags drive systemd, `docker run`, and Helm.
+
+It fits best when you want to **run untrusted or public-repository CI safely on hosts or clusters you already have, with nothing running while idle**. If raw build speed or `container:` jobs matter most today, use ARC (optionally with a gVisor `RuntimeClass`).
+
 ## How it works
 
 ```mermaid
@@ -178,13 +202,16 @@ A job sees the stock `ghcr.io/actions/actions-runner` image: Ubuntu, user `runne
 | Root filesystem | Read-only image layers with an in-memory writable layer |
 | Network | Outbound NAT; the sandbox has its own network stack and no host network access |
 
-## Limits
+## Trade-offs
 
-- **Container jobs and services**: jobs that use `container:` or `services:` need Docker, which the stock runner image does not start. gvx can run `docker:dind`; built-in support is not implemented yet.
+- **Performance**: on Linux, gvx uses the `systrap` platform, which traps guest system calls with `seccomp` in stub processes instead of using hardware virtualization. Syscall-heavy work runs slower than on the host: in the verified run, compiling and testing this repository took about 3 minutes per job.
+- **No `container:` or `services:` jobs yet**: these need Docker, which the stock runner image does not start. gvx can run `docker:dind`, but built-in support is not implemented. ARC supports them through dind or its Kubernetes mode.
+- **gVisor kernel limits**: no kernel modules, eBPF, `io_uring`, `nftables` (use `iptables-legacy`), or GPU.
+- **Cold start**: the first pull compiles the runner image into the layer cache in about 70 seconds. After that, a sandbox starts in about 1 second. On Kubernetes, `runnerPod.cacheHostPath` keeps the cache warm per node.
+- **AppArmor**: Ubuntu and Debian hosts need `apparmor=unconfined` for the container or Pod (see [Container](#container)).
 - **Same architecture only**: guests must match the host CPU (`linux/amd64` or `linux/arm64`).
-- **Performance**: on Linux, gvx uses the `systrap` platform, so syscall-heavy work (large builds) runs slower than on the host.
-- **Kernel features**: gVisor omits kernel modules, eBPF, `io_uring`, and `nftables` (use `iptables-legacy`).
 - **One controller per scale set**: a scale set has one message session, so run one replica per scale set.
+- **Maturity**: ARC is the official and widely deployed option. This project is new.
 
 ## Verified
 
@@ -206,4 +233,4 @@ Commits follow Conventional Commits (`feat:`, `fix:`, `ci:`, `docs:`). CI runs o
 
 ## License
 
-Apache-2.0; see [LICENSE](LICENSE).
+Copyright 2026 GoSuda. Licensed under the Apache License, Version 2.0; see [LICENSE](LICENSE).
