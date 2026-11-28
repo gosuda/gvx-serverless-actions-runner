@@ -240,8 +240,8 @@ func (l *KubeLauncher) podSpec(podName, runnerName string, labels map[string]str
 		cacheVolume = map[string]any{"name": "cache", "hostPath": map[string]any{"path": l.kopts.CacheHostPath, "type": "DirectoryOrCreate"}}
 		// A new hostPath directory belongs to root; hand it to the runner UID once.
 		initContainers = append(initContainers, map[string]any{
-			"name":    "cache-owner",
-			"image":   l.kopts.Image,
+			"name":  "cache-owner",
+			"image": l.kopts.Image,
 			// Only entries with another owner are touched, so a warm cache costs one walk.
 			"command": []string{"/bin/sh", "-c", fmt.Sprintf("find %s ! -user %d -exec chown %d:%d {} +", KubeCacheDir, runnerUID, runnerUID, runnerUID)},
 			"securityContext": map[string]any{
