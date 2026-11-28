@@ -70,7 +70,7 @@ fi
 
 UNIT_SRC=$TMP/unit
 ENV_SRC=$TMP/example.env
-HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
+HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || HERE=
 if [ -n "$BINARY" ] && [ -f "$HERE/../deploy/systemd/gvx-actions-runner@.service" ]; then
   UNIT_SRC=$HERE/../deploy/systemd/gvx-actions-runner@.service
   ENV_SRC=$HERE/../deploy/systemd/example.env

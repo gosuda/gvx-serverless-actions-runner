@@ -169,6 +169,10 @@ func Parse(args []string, getenv func(string) string) (*Config, error) {
 	if err := c.loadSecretFiles(); err != nil {
 		return nil, err
 	}
+	// Secrets mounted from files or created with --from-file often end in a newline,
+	// which is invalid in an HTTP header.
+	c.Token = strings.TrimSpace(c.Token)
+	c.AppClientID = strings.TrimSpace(c.AppClientID)
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}

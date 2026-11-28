@@ -52,3 +52,15 @@ func TestKubeQuantity(t *testing.T) {
 		}
 	}
 }
+
+func TestParseTrimsCredentialWhitespace(t *testing.T) {
+	c, err := Parse(nil, env(map[string]string{
+		"GVX_RUNNER_URL": "https://github.com/o/r", "GVX_RUNNER_NAME": "n", "GVX_RUNNER_TOKEN": "ghp_x\n",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Token != "ghp_x" {
+		t.Errorf("token = %q, want the trailing newline trimmed", c.Token)
+	}
+}
