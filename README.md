@@ -185,6 +185,12 @@ The default `backend: kubernetes` creates one Pod and one JIT Secret per job. Th
 
 See [`values.yaml`](charts/gvx-actions-runner/values.yaml) for every value.
 
+#### Shutdown and restart
+
+The controller stops admitting runners on shutdown. It allows up to 75 seconds of the default 90-second grace period for the message session, runner deregistration and sandbox shutdown. If GitHub refuses deregistration, the controller leaves the runner alone and logs the reason. Local processes remain subject to the host service manager's shutdown policy.
+
+On Kubernetes, a terminating Pod still occupies a slot. The controller tries a Pod deletion up to three times per poll cycle for transient failures and checks for exit before reusing the slot. If a Pod creation response is lost, the controller requires two checks at least a minute apart to confirm absence. On restart it waits for a complete Pod inventory, then counts nonterminal runner Pods for this registration URL, runner group and scale set against `maxRunners`. Check the startup log for occupied and available slots. Pods from older versions can lack group identity. Matching legacy Pods count against capacity until they exit. The controller logs their names and leaves them in place. Verify ownership and job status before cleaning them up manually.
+
 ## Configuration
 
 Every flag has an environment variable: upper-case the flag name, replace `-` with `_`, and prefix `GVX_RUNNER_` (`--max-runners` becomes `GVX_RUNNER_MAX_RUNNERS`). Flags win over the environment.

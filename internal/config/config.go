@@ -420,6 +420,8 @@ func (c *Config) KubeOptions() sandbox.KubeOptions {
 		ImagePullPolicy: c.KubeImagePullPolicy,
 		Tolerations:     c.KubeTolerations,
 		ScaleSetName:    c.ScaleSetName,
+		RegistrationURL: c.RegistrationURL,
+		RunnerGroup:     c.RunnerGroup,
 	}
 }
 

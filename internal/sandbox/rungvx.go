@@ -75,22 +75,26 @@ func (h *Handle) Err() error { return h.err }
 
 // Stop sends SIGTERM to the sandbox process group, then SIGKILL after the stop timeout.
 func (h *Handle) Stop() {
-	h.stopOnce.Do(h.stop)
+	h.StopContext(context.Background())
 }
 
-func (h *Handle) stop() {
-	select {
-	case <-h.done:
-		return
-	default:
-	}
-	signalGroup(h.cmd, syscall.SIGTERM)
-	select {
-	case <-h.done:
-	case <-time.After(h.stopTO):
-		signalGroup(h.cmd, syscall.SIGKILL)
-		<-h.done
-	}
+// StopContext bounds the grace period. The process waiter alone closes Done.
+func (h *Handle) StopContext(ctx context.Context) {
+	h.stopOnce.Do(func() {
+		select {
+		case <-h.done:
+			return
+		default:
+		}
+		signalGroup(h.cmd, syscall.SIGTERM)
+		select {
+		case <-h.done:
+		case <-ctx.Done():
+			signalGroup(h.cmd, syscall.SIGKILL)
+		case <-time.After(h.stopTO):
+			signalGroup(h.cmd, syscall.SIGKILL)
+		}
+	})
 }
 
 // Args returns the rungvx argument list for one runner. It never contains the JIT
@@ -202,8 +206,8 @@ func sameEnvKey(a, b string) bool {
 	return a == b
 }
 
-// Start launches one runner sandbox. The sandbox ends when the runner finishes its job,
-// when Stop is called, or when ctx is cancelled.
+// Start launches one runner sandbox. Cancellation prevents a new launch,
+// but only the scaler can decide whether it is safe to stop a running job.
 func (l *Launcher) Start(ctx context.Context, name, jitConfig string) (*Handle, error) {
 	cmd := exec.Command(l.opts.RungvxPath, l.opts.Args(name)...)
 	cmd.Env = l.opts.Env(jitConfig, os.Environ())
@@ -233,13 +237,6 @@ func (l *Launcher) Start(ctx context.Context, name, jitConfig string) (*Handle, 
 		<-logDone
 		h.err = cmd.Wait()
 		close(h.done)
-	}()
-	go func() {
-		select {
-		case <-ctx.Done():
-			h.Stop()
-		case <-h.done:
-		}
 	}()
 	return h, nil
 }

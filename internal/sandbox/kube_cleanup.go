@@ -1,0 +1,312 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// A timed-out CREATE may still commit after the first 404. Require fresh
+// evidence of absence at least a minute apart before releasing that slot.
+const createObservationWindow = time.Minute
+
+func confirmedMissing(uid string, missingSince *time.Time) bool {
+	if uid != "" {
+		return true
+	}
+	if missingSince.IsZero() {
+		*missingSince = time.Now()
+	}
+	return time.Since(*missingSince) >= createObservationWindow
+}
+
+type objectMeta struct {
+	Name              string            `json:"name"`
+	UID               string            `json:"uid"`
+	Namespace         string            `json:"namespace"`
+	Labels            map[string]string `json:"labels"`
+	Annotations       map[string]string `json:"annotations"`
+	DeletionTimestamp *string           `json:"deletionTimestamp"`
+}
+
+type podInfo struct {
+	Metadata objectMeta `json:"metadata"`
+	Status   struct {
+		Phase string `json:"phase"`
+	} `json:"status"`
+}
+
+type kubeHandle struct {
+	name, uid  string
+	attempt    string // only needed when the create response was lost
+	readOnly   bool
+	done, stop chan struct{}
+	once       sync.Once
+	err        error
+}
+
+func (h *kubeHandle) Done() <-chan struct{} { return h.done }
+func (h *kubeHandle) Err() error            { return h.err }
+
+// Stop asks the sole watcher to delete the Pod. Done reports actual exit.
+func (h *kubeHandle) Stop() { h.once.Do(func() { close(h.stop) }) }
+
+func (l *KubeLauncher) trackPod(ctx context.Context, name, uid string) *kubeHandle {
+	return l.observe(ctx, &kubeHandle{name: name, uid: uid})
+}
+
+func (l *KubeLauncher) observe(ctx context.Context, h *kubeHandle) *kubeHandle {
+	h.done = make(chan struct{})
+	h.stop = make(chan struct{})
+	l.wg.Go(func() { l.watch(ctx, h) })
+	return h
+}
+
+// watch never treats canceling a watch or accepting a DELETE as proof of exit.
+func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
+	stop := h.stop
+	var requested, deleting bool
+	var missingSince time.Time
+	log := l.logger.With(slog.String("pod", h.name))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			stop = nil
+			requested = true
+		case <-time.After(pollInterval):
+		}
+		st, err := l.api.podStatus(ctx, l.kopts.Namespace, h.name)
+		switch {
+		case errors.Is(err, errNotFound):
+			if !confirmedMissing(h.uid, &missingSince) {
+				continue
+			}
+			close(h.done)
+			return
+		case err != nil:
+			log.Debug("Read Pod status failed", slog.Any("error", err))
+			continue
+		case st.metadata.UID == "":
+			log.Warn("Cannot identify runner Pod")
+			continue
+		case h.uid == "":
+			if h.attempt == "" || st.metadata.Annotations[annotationAttempt] != h.attempt || st.metadata.Annotations[annotationOwner] != l.owner() {
+				// A same-name Pod can disappear before our CREATE commits.
+				if !confirmedMissing(h.uid, &missingSince) {
+					continue
+				}
+				h.err = errors.New("Pod belongs to a different create attempt")
+				close(h.done)
+				return
+			}
+			h.uid = st.metadata.UID
+		case st.metadata.UID != h.uid:
+			h.err = errors.New("Pod was replaced")
+			close(h.done)
+			return
+		}
+		deleting = deleting || st.metadata.DeletionTimestamp != nil
+		if st.phase == "Succeeded" || st.phase == "Failed" {
+			if st.phase == "Failed" && !h.readOnly {
+				h.err = fmt.Errorf("pod failed: %s: %s", st.reason, l.api.podLogTail(ctx, l.kopts.Namespace, h.name))
+			}
+			close(h.done)
+			if !deleting && !h.readOnly {
+				l.deleteFinished(ctx, h.name, h.uid)
+			}
+			return
+		}
+		if !requested || deleting || h.readOnly {
+			continue
+		}
+		gone, err := l.api.deletePod(ctx, l.kopts.Namespace, h.name, h.uid, int64(l.opts.StopTimeout/time.Second))
+		if gone {
+			close(h.done)
+			return
+		}
+		if err != nil {
+			log.Warn("Delete runner Pod failed", slog.Any("error", err))
+			requested = retryable(err)
+			continue
+		}
+		deleting = true
+	}
+}
+
+func (l *KubeLauncher) deleteFinished(ctx context.Context, name, uid string) {
+	for {
+		_, err := l.api.deletePod(ctx, l.kopts.Namespace, name, uid, 0)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		l.logger.Warn("Delete finished Pod failed", slog.String("pod", name), slog.Any("error", err))
+		if !retryable(err) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
+	}
+}
+
+func deleteOptions(uid string) map[string]any {
+	return map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background", "preconditions": map[string]string{"uid": uid}}
+}
+
+// deletePod retries transient errors within one poll cycle. Only a 404 means
+// the Pod is already gone. A successful DELETE can leave the Pod terminating.
+func (k *kubeAPI) deletePod(ctx context.Context, ns, name, uid string, grace int64) (gone bool, err error) {
+	if uid == "" {
+		return false, errors.New("cannot delete a Pod without its UID")
+	}
+	path := "/api/v1/namespaces/" + ns + "/pods/" + name
+	options := deleteOptions(uid)
+	options["gracePeriodSeconds"] = grace
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt != 0 {
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(time.Second << (attempt - 1)):
+			}
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		_, err = k.do(ctx, http.MethodDelete, path, options)
+		if errors.Is(err, errNotFound) {
+			return true, nil
+		}
+		if err == nil || !retryable(err) {
+			break
+		}
+	}
+	return false, err
+}
+
+func retryable(err error) bool {
+	if status, ok := errors.AsType[*kubeError](err); ok {
+		switch status.code {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	n, ok := errors.AsType[net.Error](err)
+	return ok && n.Timeout() || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE)
+}
+
+// Recover returns nonterminal Pods from the previous controller. Read all
+// pages before starting any watches so a failed listing can be retried safely.
+func (l *KubeLauncher) Recover(ctx context.Context) ([]*kubeHandle, error) {
+	for {
+		pods, err := l.recoverPods(ctx)
+		if err == nil {
+			return pods, nil
+		}
+		l.logger.Warn("Cannot list runner Pods, suspending runner starts", slog.Any("error", err))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (l *KubeLauncher) recoverPods(ctx context.Context) ([]*kubeHandle, error) {
+	sel := labelName + "=gvx-actions-runner," + labelComponent + "=runner," + labelScaleSet + "=" + labelValue(l.kopts.ScaleSetName)
+	limit := 100
+	query := url.Values{"labelSelector": {sel}}
+	// Earlier controllers hashed the untrimmed URL. Accept both spellings
+	// while keeping the repository, runner group and full scale set name bound.
+	owners := map[string]bool{
+		l.owner():                           true,
+		l.ownerFor(l.kopts.RegistrationURL): true,
+		l.ownerFor(strings.Trim(l.kopts.RegistrationURL, "/") + "/"): true,
+	}
+	var pods []podInfo
+	for {
+		query.Set("limit", strconv.Itoa(limit))
+		path := "/api/v1/namespaces/" + l.kopts.Namespace + "/pods?" + query.Encode()
+		body, err := l.api.do(ctx, http.MethodGet, path, nil)
+		if errors.Is(err, errResponseTooLarge) && limit > 1 {
+			// Continue tokens belong to the original query. Start a new
+			// snapshot with smaller pages and discard all partial results.
+			limit /= 2
+			query.Del("continue")
+			pods = nil
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+			Items []podInfo `json:"items"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, err
+		}
+		if page.Items == nil {
+			return nil, errors.New("missing Pod list items")
+		}
+		for _, pod := range page.Items {
+			m := pod.Metadata
+			labels := m.Labels
+			owner := m.Annotations[annotationOwner]
+			if m.Namespace != l.kopts.Namespace || labels[labelName] != "gvx-actions-runner" || labels[labelComponent] != "runner" ||
+				labels[labelScaleSet] != labelValue(l.kopts.ScaleSetName) || labels[labelRunner] != m.Name ||
+				owner != "" && !owners[owner] {
+				continue
+			}
+			if m.UID == "" || m.Name == "" {
+				return nil, errors.New("missing runner Pod identity")
+			}
+			// Do not retain potentially large annotations across pages.
+			pod.Metadata.Labels = nil
+			pod.Metadata.Annotations = map[string]string{annotationOwner: owner}
+			pods = append(pods, pod)
+		}
+		if page.Metadata.Continue == "" {
+			break
+		}
+		query.Set("continue", page.Metadata.Continue)
+	}
+	var handles []*kubeHandle
+	for _, pod := range pods {
+		m := pod.Metadata
+		// Legacy labels can collide. Count such Pods conservatively but never delete them.
+		legacy := m.Annotations[annotationOwner] == ""
+		if legacy {
+			l.logger.Warn("Legacy Pod has no runner group identity. Verify ownership before manual cleanup", slog.String("pod", m.Name), slog.String("namespace", m.Namespace), slog.String("phase", pod.Status.Phase))
+		}
+		if pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
+			if !legacy && m.DeletionTimestamp == nil {
+				l.wg.Go(func() { l.deleteFinished(l.ctx, m.Name, m.UID) })
+			}
+			continue
+		}
+		h := l.observe(l.ctx, &kubeHandle{name: m.Name, uid: m.UID, readOnly: legacy})
+		handles = append(handles, h)
+	}
+	return handles, nil
+}

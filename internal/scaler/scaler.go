@@ -19,7 +19,8 @@ import (
 )
 
 // Sandbox tracks a runner until its resources are gone. Stop requests cleanup
-// and may be called concurrently. Only closing Done releases the slot.
+// and must return promptly, even when called concurrently. Only closing
+// Done releases the slot.
 type Sandbox interface {
 	Done() <-chan struct{}
 	Err() error
@@ -55,8 +56,10 @@ type Config struct {
 	API          RunnerAPI
 	Jobs         JobAcquirer
 	Start        StartFunc
-	Logger       *slog.Logger
-	Now          func() time.Time
+	// Existing holds nonterminal Pods discovered before the first Scale call.
+	Existing []Sandbox
+	Logger   *slog.Logger
+	Now      func() time.Time
 }
 
 type phase int
@@ -69,11 +72,14 @@ const (
 )
 
 type runner struct {
-	name    string
-	id      int64
-	sandbox Sandbox
-	created time.Time
-	phase   phase
+	name       string
+	id         int64
+	sandbox    Sandbox
+	created    time.Time
+	phase      phase
+	removeGate chan struct{}
+	removed    bool // protected by removeGate
+	stopOnce   sync.Once
 }
 
 // Stats is a point-in-time view of the scaler for metrics.
@@ -87,11 +93,14 @@ type Stats struct {
 
 // Scaler implements listener.Scaler.
 type Scaler struct {
-	cfg    Config
-	ctx    context.Context
-	cancel context.CancelFunc
+	cfg      Config
+	ctx      context.Context
+	cancel   context.CancelFunc
+	cleanup  *cleanup
+	shutdown sync.Once
 
 	mu            sync.Mutex
+	existing      int
 	runners       map[string]*runner
 	desired       int
 	demandVersion uint64
@@ -108,7 +117,8 @@ type Scaler struct {
 
 var _ listener.Scaler = (*Scaler)(nil)
 
-// New returns a Scaler. ctx bounds the lifetime of every sandbox it starts.
+// New returns a Scaler. Canceling ctx stops admission. Call Shutdown to
+// deregister runners and wait for their sandboxes to exit.
 func New(ctx context.Context, cfg Config) *Scaler {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -120,13 +130,21 @@ func New(ctx context.Context, cfg Config) *Scaler {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &Scaler{
+	existing := cfg.Existing
+	cfg.Existing = nil
+	s := &Scaler{
+		cleanup:       newCleanup(ctx),
+		existing:      len(existing),
 		cancel:        cancel,
 		cfg:           cfg,
 		ctx:           ctx,
 		runners:       make(map[string]*runner),
 		jobStatistics: newJobMetrics(),
 	}
+	for _, sb := range existing {
+		s.wg.Go(func() { s.watchExisting(sb) })
+	}
+	return s
 }
 
 // Scale reacts to one message. A nil message (long poll timeout) only reconciles,
@@ -252,8 +270,8 @@ func (s *Scaler) drain(r *runner) {
 		case <-s.ctx.Done():
 		case <-sb.Done():
 		case <-time.After(s.cfg.DrainTimeout):
-			s.cfg.Logger.Warn("Runner did not exit after its job, stopping it", slog.String("runner", r.name))
-			sb.Stop()
+			s.cfg.Logger.Warn("Runner did not exit after its job", slog.String("runner", r.name))
+			s.retire(r)
 		}
 	})
 }
@@ -288,7 +306,7 @@ func (s *Scaler) reconcile(ctx context.Context) {
 }
 
 // Starting, idle and busy runners satisfy demand. Draining runners still
-// occupy slots, so enforce MaxRunners against len(s.runners).
+// occupy slots, as do Pods recovered from a previous controller.
 func (s *Scaler) activeLocked() int {
 	active := 0
 	for _, r := range s.runners {
@@ -315,11 +333,11 @@ func (s *Scaler) adjust(ctx context.Context) {
 			}
 			return
 		}
-		if len(s.runners) >= s.cfg.MaxRunners || s.cfg.Now().Before(s.backoffUntil) {
+		if len(s.runners)+s.existing >= s.cfg.MaxRunners || s.cfg.Now().Before(s.backoffUntil) {
 			s.mu.Unlock()
 			return
 		}
-		r := &runner{name: s.runnerName(), phase: phaseStarting}
+		r := &runner{name: s.runnerName(), phase: phaseStarting, removeGate: make(chan struct{}, 1)}
 		for s.runners[r.name] != nil {
 			r.name = s.runnerName()
 		}
@@ -351,7 +369,7 @@ func (s *Scaler) removeIdle(ctx context.Context) {
 		}
 		// GitHub refuses to remove a runner that holds a job, which protects
 		// a runner whose JobStarted message has not arrived yet.
-		if err := s.cfg.API.RemoveRunner(ctx, r.id); err != nil {
+		if err := s.deregister(ctx, r); err != nil {
 			s.cfg.Logger.Info("Keeping idle runner that GitHub refused to remove", slog.String("runner", r.name), slog.Any("error", err))
 			continue
 		}
@@ -359,7 +377,7 @@ func (s *Scaler) removeIdle(ctx context.Context) {
 		r.phase = phaseDraining
 		s.mu.Unlock()
 		s.cfg.Logger.Info("Scaling down idle runner", slog.String("runner", r.name))
-		s.wg.Go(r.sandbox.Stop)
+		s.wg.Go(func() { s.stop(r) })
 	}
 }
 
@@ -404,7 +422,7 @@ func (s *Scaler) startRunner(ctx context.Context, r *runner) bool {
 		switch {
 		case err != nil:
 			r.phase = phaseDraining
-			s.wg.Go(sb.Stop)
+			s.wg.Go(func() { s.retire(r) })
 		case r.phase == phaseDraining:
 			// The job finished while the backend was still returning the handle.
 			s.drain(r)
@@ -427,8 +445,8 @@ func (s *Scaler) startRunner(ctx context.Context, r *runner) bool {
 		s.cfg.Logger.Info("Runner sandbox started", slog.String("runner", r.name), slog.Int64("runnerId", r.id))
 		return true
 	}
-	if r.id != 0 {
-		_ = s.cfg.API.RemoveRunner(context.WithoutCancel(ctx), r.id)
+	if sb == nil && r.id != 0 {
+		s.wg.Go(func() { s.finishDeregistration(r) })
 	}
 	// A failed start with a handle still occupies its slot. Other slots
 	// remain available while cleanup is pending.
@@ -465,7 +483,14 @@ func (s *Scaler) recordFailureLocked(noHandle bool) {
 // watch forgets a runner when its sandbox exits and backs off when runners keep dying
 // before they take a job.
 func (s *Scaler) watch(r *runner) {
-	<-r.sandbox.Done()
+	select {
+	case <-r.sandbox.Done():
+		defer s.finishDeregistration(r)
+	case <-s.cleanup.stopping:
+		if !s.awaitShutdownExit(r) {
+			return
+		}
+	}
 	s.mu.Lock()
 	delete(s.runners, r.name)
 	early := r.phase == phaseIdle
@@ -477,45 +502,11 @@ func (s *Scaler) watch(r *runner) {
 	s.reconcile(s.ctx)
 
 	attrs := []any{slog.String("runner", r.name), slog.Any("exit", r.sandbox.Err())}
-	if !early {
+	if early {
+		s.cfg.Logger.Warn("Runner sandbox exited before it ran a job", attrs...)
+	} else {
 		s.cfg.Logger.Info("Runner sandbox exited", attrs...)
-		return
 	}
-	s.cfg.Logger.Warn("Runner sandbox exited before it ran a job", attrs...)
-	if r.id != 0 {
-		_ = s.cfg.API.RemoveRunner(context.WithoutCancel(s.ctx), r.id)
-	}
-}
-
-// Shutdown stops every sandbox and waits for the watchers to finish.
-func (s *Scaler) Shutdown(ctx context.Context) {
-	s.mu.Lock()
-	s.cancel()
-	running := s.reconciling
-	s.mu.Unlock()
-	// A start already in flight may still hand us a sandbox after cancellation.
-	if running != nil {
-		<-running
-	}
-	s.mu.Lock()
-	all := make([]*runner, 0, len(s.runners))
-	for _, r := range s.runners {
-		all = append(all, r)
-	}
-	s.mu.Unlock()
-
-	var wg sync.WaitGroup
-	for _, r := range all {
-		wg.Go(func() {
-			s.cfg.Logger.Info("Stopping runner sandbox", slog.String("runner", r.name))
-			r.sandbox.Stop()
-			if r.id != 0 {
-				_ = s.cfg.API.RemoveRunner(ctx, r.id)
-			}
-		})
-	}
-	wg.Wait()
-	s.wg.Wait()
 }
 
 // Stats returns a snapshot for metrics.
@@ -534,6 +525,7 @@ func (s *Scaler) Stats() Stats {
 			st.Draining++
 		}
 	}
+	st.Draining += s.existing
 	return st
 }
 
