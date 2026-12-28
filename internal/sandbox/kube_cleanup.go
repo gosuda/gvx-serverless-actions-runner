@@ -21,6 +21,16 @@ import (
 // evidence of absence at least a minute apart before releasing that slot.
 const createObservationWindow = time.Minute
 
+func confirmedMissing(uid string, missingSince *time.Time) bool {
+	if uid != "" {
+		return true
+	}
+	if missingSince.IsZero() {
+		*missingSince = time.Now()
+	}
+	return time.Since(*missingSince) >= createObservationWindow
+}
+
 type objectMeta struct {
 	Name              string            `json:"name"`
 	UID               string            `json:"uid"`
@@ -81,13 +91,8 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 		st, err := l.api.podStatus(ctx, l.kopts.Namespace, h.name)
 		switch {
 		case errors.Is(err, errNotFound):
-			if h.uid == "" {
-				if missingSince.IsZero() {
-					missingSince = time.Now()
-				}
-				if time.Since(missingSince) < createObservationWindow {
-					continue
-				}
+			if !confirmedMissing(h.uid, &missingSince) {
+				continue
 			}
 			close(h.done)
 			return
@@ -99,6 +104,10 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 			continue
 		case h.uid == "":
 			if h.attempt == "" || st.metadata.Annotations[annotationAttempt] != h.attempt || st.metadata.Annotations[annotationOwner] != l.owner() {
+				// A same-name Pod can disappear before our CREATE commits.
+				if !confirmedMissing(h.uid, &missingSince) {
+					continue
+				}
 				h.err = errors.New("Pod belongs to a different create attempt")
 				close(h.done)
 				return

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -205,8 +206,19 @@ func TestRecoverLargeInventory(t *testing.T) {
 }
 
 func TestUncertainCreateNeedsConfirmedAbsence(t *testing.T) {
-	for _, outcome := range []string{"delayed", "never created", "foreign attempt"} {
-		t.Run(outcome, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		createdAfter time.Duration // zero if our POST never commits
+		foreignKey   string        // annotation that differs on a same-name Pod
+	}{
+		{"delayed", 500 * time.Millisecond, ""},
+		{"never created", 0, ""},
+		{"foreign attempt", 0, annotationAttempt},
+		{"delayed after 404s", 5 * time.Second, ""},
+		{"delayed after foreign attempt", 5 * time.Second, annotationAttempt},
+		{"delayed after foreign owner", 5 * time.Second, annotationOwner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
 				var pod podInfo
@@ -227,17 +239,27 @@ func TestUncertainCreateNeedsConfirmedAbsence(t *testing.T) {
 							t.Error(err)
 						}
 						pod.Metadata.UID = "delayed-uid"
-						if outcome == "foreign attempt" {
-							pod.Metadata.Annotations[annotationAttempt] = "different"
-						}
 						return kubeReply(504, "")
 					case r.Method == http.MethodGet:
-						if time.Since(start) < 500*time.Millisecond || gone.Load() || outcome == "never created" {
+						elapsed := time.Since(start)
+						if tc.foreignKey != "" && elapsed >= 3*time.Second && (tc.createdAfter == 0 || elapsed < 4*time.Second) {
+							foreign := pod
+							foreign.Metadata.UID = "foreign-uid"
+							foreign.Metadata.Annotations = maps.Clone(pod.Metadata.Annotations)
+							foreign.Metadata.Annotations[tc.foreignKey] = "different"
+							body, _ := json.Marshal(foreign)
+							return kubeReply(200, string(body))
+						}
+						if tc.createdAfter == 0 || elapsed < tc.createdAfter || gone.Load() {
 							return kubeReply(404, "")
 						}
 						body, _ := json.Marshal(pod)
 						return kubeReply(200, string(body))
 					default:
+						var options struct{ Preconditions struct{ UID string } }
+						if err := json.NewDecoder(r.Body).Decode(&options); err != nil || options.Preconditions.UID != "delayed-uid" {
+							t.Errorf("delete options = %+v, err = %v", options, err)
+						}
 						deleted.Add(1)
 						return kubeReply(202, "")
 					}
@@ -253,32 +275,34 @@ func TestUncertainCreateNeedsConfirmedAbsence(t *testing.T) {
 				if err := s.Scale(t.Context(), msg); err != nil {
 					t.Fatal(err)
 				}
-				time.Sleep(500 * time.Millisecond)
-				synctest.Wait()
-				if api.starts.Load() != 1 || s.Stats().Draining != 1 {
-					t.Fatalf("released slot after first 404: starts=%d stats=%+v", api.starts.Load(), s.Stats())
-				}
-				if outcome == "never created" {
-					time.Sleep(time.Minute - time.Second)
+				checkDraining := func(at time.Duration, wantDeletes int32) {
+					t.Helper()
+					time.Sleep(at - time.Since(start))
 					synctest.Wait()
-					if api.starts.Load() != 1 {
-						t.Fatal("released an uncertain slot before the observation window ended")
+					if api.starts.Load() != 1 || s.Stats().Draining != 1 || deleted.Load() != wantDeletes {
+						t.Errorf("at %s: starts=%d stats=%+v deletes=%d, want one draining runner and %d deletes", at, api.starts.Load(), s.Stats(), deleted.Load(), wantDeletes)
 					}
 				}
-				time.Sleep(5 * time.Minute)
-				synctest.Wait()
-				if outcome == "delayed" {
-					if api.starts.Load() != 1 || deleted.Load() != 1 {
-						t.Fatalf("pending Pod: starts=%d deletes=%d", api.starts.Load(), deleted.Load())
+				checkDraining(500*time.Millisecond, 0)
+				if tc.createdAfter == 0 {
+					checkDraining(time.Minute-time.Second, 0)
+					time.Sleep(time.Second)
+				} else {
+					if tc.createdAfter > pollInterval {
+						checkDraining(3*time.Second, 0)
+						checkDraining(6*time.Second, 1)
+					} else {
+						checkDraining(5*time.Minute, 1)
 					}
 					gone.Store(true)
 					time.Sleep(pollInterval)
-					synctest.Wait()
-				} else if deleted.Load() != 0 {
+				}
+				synctest.Wait()
+				if tc.createdAfter == 0 && deleted.Load() != 0 {
 					t.Fatal("deleted a missing or foreign Pod")
 				}
-				if api.starts.Load() != 2 {
-					t.Fatalf("JIT calls %d, want one replacement", api.starts.Load())
+				if api.starts.Load() != 2 || s.Stats().Idle != 1 || s.Stats().Draining != 0 {
+					t.Fatalf("at %s: JIT calls %d stats=%+v, want one replacement", time.Since(start), api.starts.Load(), s.Stats())
 				}
 			})
 		})
