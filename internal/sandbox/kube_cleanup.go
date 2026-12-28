@@ -52,16 +52,23 @@ type podInfo struct {
 type kubeHandle struct {
 	name, uid       string
 	created         time.Time
-	attempt         string // only needed when the create response was lost
+	attempt         string        // only needed when the create response was lost
+	secretReady     chan struct{} // closed only after linking or confirming removal
 	recoveredSecret *jitSecret
 	readOnly        bool
 	done, stop      chan struct{}
 	once            sync.Once
-	err             error
+	startErr        error // set by Start before returning a partial handle
+	err             error // owned by the Pod watcher
 }
 
 func (h *kubeHandle) Done() <-chan struct{} { return h.done }
-func (h *kubeHandle) Err() error            { return h.err }
+func (h *kubeHandle) Err() error {
+	if h.startErr != nil {
+		return h.startErr
+	}
+	return h.err
+}
 
 // Stop asks the sole watcher to delete the Pod. Done reports actual exit.
 func (h *kubeHandle) Stop() { h.once.Do(func() { close(h.stop) }) }
@@ -84,6 +91,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 	var requested, deleting bool
 	var missingSince time.Time
 	var rejectedVersion string
+	var waitSecret <-chan struct{}
 	log := l.logger.With(slog.String("pod", h.name))
 	for {
 		select {
@@ -92,6 +100,9 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 		case <-stop:
 			stop = nil
 			requested = true
+		case <-waitSecret:
+			// Recheck immediately even if less than one poll interval remains.
+			waitSecret = nil
 		case <-time.After(pollInterval):
 		}
 		st, err := l.api.podStatus(ctx, l.kopts.Namespace, h.name)
@@ -154,6 +165,17 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 				continue
 			}
 		}
+		// Keep polling while cleanup is blocked. A Pending Pod can start,
+		// disappear or be replaced while we wait for the Secret.
+		if ready := l.preparePodCleanup(h); ready != nil {
+			select {
+			case <-ready:
+				waitSecret = nil
+			default:
+				waitSecret = ready
+				continue
+			}
+		}
 		gone, err := l.api.deletePod(ctx, l.kopts.Namespace, h.name, h.uid, version, int64(l.opts.StopTimeout/time.Second))
 		if err != nil {
 			log.Warn("Delete runner Pod failed", slog.Any("error", err))
@@ -177,11 +199,24 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 	}
 }
 
-// Keep a recovered Pod as evidence of the Secret identity until cleanup
-// succeeds. A fresh controller must be able to retry if shutdown interrupts it.
+// The watcher starts recovered Secret cleanup only when the Pod has exited
+// or is eligible for deletion. New attempts already have a pending owner PATCH
+// or rollback, and must observe the result of that same operation.
+func (l *KubeLauncher) preparePodCleanup(h *kubeHandle) <-chan struct{} {
+	if h.recoveredSecret != nil && h.secretReady == nil {
+		h.secretReady = make(chan struct{})
+		l.removeSecret(*h.recoveredSecret, h.secretReady)
+	}
+	return h.secretReady
+}
+
 func (l *KubeLauncher) finishPod(ctx context.Context, h *kubeHandle, deleteFinished bool) {
-	if h.recoveredSecret != nil && !l.removeSecret(*h.recoveredSecret) {
-		return
+	if ready := l.preparePodCleanup(h); ready != nil {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return
+		}
 	}
 	close(h.done)
 	if deleteFinished {

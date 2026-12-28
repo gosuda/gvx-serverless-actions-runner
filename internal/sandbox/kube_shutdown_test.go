@@ -112,6 +112,7 @@ func TestSecretCleanupDuringDeregistration(t *testing.T) {
 		latency                          time.Duration
 	}{
 		{"immediate", 0, false, true, false, 2 * time.Second},
+		{"late Secret", 0, false, true, false, 2 * time.Second},
 		{"slow response", 2, false, true, false, 2 * time.Second},
 		{"late response", 74, false, true, false, 2 * time.Second},
 		{"retry with room", 67, true, false, false, 2 * time.Second},
@@ -162,6 +163,13 @@ func TestSecretCleanupDuringDeregistration(t *testing.T) {
 								return kubeReply(503, "")
 							}
 						}
+						if tc.name == "late Secret" {
+							// Accepted while terminating, then confirmed absent at 74s.
+							a.keepSecret = time.Since(firstDelete) < 71*time.Second
+							if a.secretDeletes > 0 {
+								return a.respond(r)
+							}
+						}
 						if !a.secretGone {
 							select {
 							case <-r.Context().Done():
@@ -194,6 +202,9 @@ func TestSecretCleanupDuringDeregistration(t *testing.T) {
 				if err := <-done; err != nil {
 					t.Fatal(err)
 				}
+				if tc.name == "late Secret" && elapsed != 74*time.Second {
+					t.Errorf("missed the last second of the shutdown budget: elapsed %s", elapsed)
+				}
 				if !removed.Load() || !deleted.Load() || elapsed < delay || elapsed > scaler.ShutdownTimeout {
 					t.Errorf("deregistration or Pod cleanup failed after %v", elapsed)
 				}
@@ -217,11 +228,17 @@ func (a *busyStartupAPI) RemoveRunner(context.Context, int64) error {
 }
 
 func TestRestartAfterFailedSecretOwnerAndBusyRunner(t *testing.T) {
-	for _, phase := range []string{"Running", "Succeeded", "Failed"} {
-		t.Run(phase, func(t *testing.T) {
+	for _, tc := range []struct {
+		phase, beforeShutdown string
+	}{
+		{"Running", "busy"}, {"Succeeded", "busy"}, {"Failed", "busy"},
+		{"Succeeded", "natural exit"}, {"Failed", "natural exit"}, {"Running", "stop"},
+	} {
+		t.Run(tc.phase+"/"+tc.beforeShutdown, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				a := &startupAPI{t: t, phase: "Running", patchFailures: 3, keepSecret: true}
+				a := &startupAPI{t: t, phase: "Running", patchFailures: 3, keepSecret: true, secretDeleteFailures: 100}
 				var pod podInfo
+				var podDeleted atomic.Bool
 				transport := func(r *http.Request) *http.Response {
 					switch {
 					case strings.HasSuffix(r.URL.Path, "/replacement"):
@@ -238,7 +255,15 @@ func TestRestartAfterFailedSecretOwnerAndBusyRunner(t *testing.T) {
 						pod.Status.Phase = "Running"
 						a.attempt = pod.Metadata.Annotations[annotationAttempt]
 						a.secretOwner = pod.Metadata.Annotations[annotationOwner]
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods/runner") && podDeleted.Load():
+						return kubeReply(404, "")
+					case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/pods/runner"):
+						podDeleted.Store(true)
+						return a.respond(r)
 					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
+						if podDeleted.Load() {
+							return kubeReply(200, `{"items":[]}`)
+						}
 						b, _ := json.Marshal(map[string]any{"items": []podInfo{pod}})
 						return kubeReply(200, string(b))
 					}
@@ -246,7 +271,11 @@ func TestRestartAfterFailedSecretOwnerAndBusyRunner(t *testing.T) {
 				}
 				first := testKube(t, transport)
 				api := &busyStartupAPI{}
-				old := scaler.New(t.Context(), scaler.Config{MinRunners: 1, MaxRunners: 1, API: api,
+				var runnerAPI scaler.RunnerAPI = api
+				if tc.beforeShutdown == "stop" {
+					runnerAPI = &api.recoveryAPI
+				}
+				old := scaler.New(t.Context(), scaler.Config{MinRunners: 1, MaxRunners: 1, API: runnerAPI,
 					Start: func(ctx context.Context, _, jit string) (scaler.Sandbox, error) {
 						return first.Start(ctx, "runner", jit)
 					},
@@ -255,18 +284,35 @@ func TestRestartAfterFailedSecretOwnerAndBusyRunner(t *testing.T) {
 				if err := old.Scale(t.Context(), msg); err != nil {
 					t.Fatal(err)
 				}
+				advanceStartup(pollInterval)
+				if tc.beforeShutdown == "natural exit" {
+					a.mu.Lock()
+					a.phase = tc.phase
+					a.mu.Unlock()
+				}
 				advanceStartup(time.Minute)
+				start := time.Now()
 				old.Shutdown(t.Context())
 				first.Close()
-				if api.removals.Load() == 0 || a.patches != 3 || a.podDeletes != 0 || a.secretGone || a.secretDeletes == 0 {
-					t.Fatal("expected busy runner with unconfirmed Secret deletion")
+				if tc.beforeShutdown == "stop" && time.Since(start) != scaler.ShutdownTimeout {
+					t.Error("did not use the common shutdown deadline during the Secret outage")
 				}
+				if time.Since(start) > scaler.ShutdownTimeout || old.Stats().Draining != 1 || api.starts.Load() != 1 {
+					t.Error("failed Secret cleanup exceeded shutdown budget or released the slot")
+				}
+				if api.removals.Load() == 0 || a.patches != 3 || a.secretGone || a.secretDeletes == 0 {
+					t.Fatal("expected unconfirmed Secret deletion")
+				}
+				if podDeleted.Load() {
+					t.Error("controller discarded the only surviving Secret identity")
+				}
+				a.secretDeleteFailures = 0
 				previous := a.secretDeletes
 				if pod.Metadata.Annotations[annotationSecretUID] != "s1" {
 					t.Error("missing Secret UID on Pod")
 				}
-				pod.Status.Phase = phase
-				a.phase = phase
+				pod.Status.Phase = tc.phase
+				a.phase = tc.phase
 				second := testKube(t, transport)
 				handles, err := second.Recover(t.Context())
 				if err != nil {

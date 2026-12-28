@@ -194,7 +194,7 @@ For failed Pods, controller logs now show the termination reason and exit code w
 
 Five minutes is a starting point. Compare startup times with cold and warm caches on your cluster before choosing an operating limit. The [verified](#verified) cold start of about 160 seconds measures the full interval from job queueing to execution.
 
-If linking a JIT Secret to its Pod fails after retries, the controller starts deleting the Secret while GitHub deregistration proceeds. Running containers already have their environment. The slot stays occupied until Secret removal and Pod exit are confirmed.
+If linking a JIT Secret to its Pod fails after retries, the controller starts deleting the Secret while GitHub deregistration proceeds. Running containers already have their environment. The controller keeps the Pod as a recovery record until it confirms ownership or Secret removal, even if the Pod exits, times out or receives a stop request in the meantime. A failed start holds its slot until Secret removal and Pod exit are confirmed.
 
 A metadata-only dry-run patch checks the attempt ID after a lost Secret creation response. On restart the controller also checks for unlinked Secrets using the surviving Pod identities. A completed Pod with an outstanding Secret check still holds its slot until cleanup is confirmed. The controller cannot discover an orphan without a surviving Pod. Unresolved API errors can keep a slot occupied.
 

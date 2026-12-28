@@ -153,18 +153,25 @@ func (l *KubeLauncher) Start(ctx context.Context, name, jitConfig string) (*kube
 			err = errors.New("missing Pod UID")
 		}
 	}
+	// Start observing immediately. Even a terminal Pod may be the only
+	// surviving record of an unlinked Secret if the controller restarts.
+	h := &kubeHandle{name: podName, secretReady: make(chan struct{})}
 	if err != nil {
-		var h *kubeHandle
-		if createUncertain(err) {
-			h = l.observe(l.ctx, &kubeHandle{name: podName, attempt: ref.attempt})
+		cause := fmt.Errorf("create runner Pod: %w", err)
+		if !createUncertain(err) {
+			return l.rollback(ref, nil, cause)
 		}
-		return l.rollback(ref, h, fmt.Errorf("create runner Pod: %w", err))
+		h.attempt = ref.attempt
+		return l.rollback(ref, l.observe(l.ctx, h), cause)
 	}
 
-	h := l.observe(l.ctx, &kubeHandle{name: podName, uid: pod.Metadata.UID, created: podCreationTime(pod.Metadata)})
+	h.uid = pod.Metadata.UID
+	h.created = podCreationTime(pod.Metadata)
+	l.observe(l.ctx, h)
 	if err := l.setSecretOwner(ctx, ref, pod.Metadata.UID); err != nil {
 		return l.rollback(ref, h, fmt.Errorf("set JIT Secret owner: %w", err))
 	}
+	close(h.secretReady)
 	return h, nil
 }
 
