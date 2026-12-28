@@ -84,8 +84,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - run: shellcheck scripts/*.sh
-      - run: python3 scripts/tests/install.py
+      - run: python3 -m unittest scripts.tests.install scripts.tests.verify_rungvx
+      - name: Verify all five rungvx archives when the pin changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed=$(git diff --name-only "$BASE_SHA" HEAD -- RUNGVX_VERSION)
+          if [ -n "$changed" ]; then
+            python3 scripts/verify_rungvx.py
+          fi
       - name: Validate the launchd plist
         run: python3 -c "import plistlib,sys; plistlib.load(open(sys.argv[1],'rb'))" deploy/launchd/dev.gosuda.gvx-actions-runner.plist
       - run: systemd-analyze verify --man=no deploy/systemd/gvx-actions-runner@.service 2>&1 | grep -v "Failed to load environment files" || true
