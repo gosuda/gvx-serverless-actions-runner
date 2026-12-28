@@ -25,20 +25,25 @@ import (
 const KubeCacheDir = "/cache"
 
 const (
-	saDir             = "/var/run/secrets/kubernetes.io/serviceaccount"
-	labelName         = "app.kubernetes.io/name"
-	labelComponent    = "app.kubernetes.io/component"
-	labelScaleSet     = "gvx.gosuda.org/scale-set"
-	labelRunner       = "gvx.gosuda.org/runner"
-	jitSecretKey      = "jitconfig"
-	pollInterval      = 3 * time.Second
-	annotationOwner   = "gvx.gosuda.org/owner"
-	annotationAttempt = "gvx.gosuda.org/attempt"
-	runnerUID         = 65532
+	saDir               = "/var/run/secrets/kubernetes.io/serviceaccount"
+	labelName           = "app.kubernetes.io/name"
+	labelComponent      = "app.kubernetes.io/component"
+	labelScaleSet       = "gvx.gosuda.org/scale-set"
+	labelRunner         = "gvx.gosuda.org/runner"
+	jitSecretKey        = "jitconfig"
+	pollInterval        = 3 * time.Second
+	annotationOwner     = "gvx.gosuda.org/owner"
+	annotationAttempt   = "gvx.gosuda.org/attempt"
+	annotationSecretUID = "gvx.gosuda.org/secret-uid"
+	runnerUID           = 65532
 )
+
+// DefaultKubeStartupTimeout is an initial limit for scheduling and image pulls.
+const DefaultKubeStartupTimeout = 5 * time.Minute
 
 // KubeOptions configures runner Pods.
 type KubeOptions struct {
+	StartupTimeout  time.Duration
 	Namespace       string
 	Image           string
 	ServiceAccount  string
@@ -113,24 +118,34 @@ func (l *KubeLauncher) Start(ctx context.Context, name, jitConfig string) (*kube
 	podName := dnsName(name)
 	ns := l.kopts.Namespace
 	labels := l.labels(podName)
-
+	ref := jitSecret{name: podName, attempt: rand.Text()}
+	annotations := map[string]string{annotationOwner: l.owner(), annotationAttempt: ref.attempt}
 	secret := map[string]any{
 		"apiVersion": "v1", "kind": "Secret",
-		"metadata":   map[string]any{"name": podName, "labels": labels},
+		"metadata":   map[string]any{"name": podName, "labels": labels, "annotations": annotations},
 		"type":       "Opaque",
 		"stringData": map[string]string{jitSecretKey: jitConfig},
 	}
-	secretBody, err := l.api.do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/secrets", secret)
+	body, err := l.api.requestSecret(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/secrets", secret)
+	if err == nil {
+		var m objectMeta
+		m, err = secretMetadata(body, podName)
+		if err == nil {
+			ref.uid = m.UID
+		}
+	}
 	if err != nil {
-		return nil, fmt.Errorf("create JIT secret: %w", err)
+		cause := fmt.Errorf("create JIT secret: %w", err)
+		if !createUncertain(err) {
+			return nil, cause
+		}
+		return l.rollback(ref, nil, cause)
 	}
 
-	// Resolve a lost create response without ever deleting a same-name replacement.
-	attempt := rand.Text()
+	// Preserve identity across a restart between Pod creation and owner PATCH.
+	annotations[annotationSecretUID] = ref.uid
 	spec := l.podSpec(podName, name, labels)
-	spec["metadata"].(map[string]any)["annotations"] = map[string]string{
-		annotationOwner: l.owner(), annotationAttempt: attempt,
-	}
+	spec["metadata"].(map[string]any)["annotations"] = annotations
 	podBody, err := l.api.do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", spec)
 	var pod podInfo
 	if err == nil {
@@ -138,31 +153,31 @@ func (l *KubeLauncher) Start(ctx context.Context, name, jitConfig string) (*kube
 			err = errors.New("missing Pod UID")
 		}
 	}
+	// Start observing immediately. Even a terminal Pod may be the only
+	// surviving record of an unlinked Secret if the controller restarts.
+	h := &kubeHandle{name: podName, secretReady: make(chan struct{})}
 	if err != nil {
-		var secretInfo podInfo
-		if json.Unmarshal(secretBody, &secretInfo) == nil && secretInfo.Metadata.UID != "" {
-			clean, cancel := context.WithTimeout(l.ctx, 10*time.Second)
-			defer cancel()
-			_, e := l.api.do(clean, http.MethodDelete, "/api/v1/namespaces/"+ns+"/secrets/"+podName, deleteOptions(secretInfo.Metadata.UID))
-			if e != nil && !errors.Is(e, errNotFound) {
-				l.logger.Warn("Delete JIT Secret failed", slog.String("secret", podName), slog.Any("error", e))
-			}
+		cause := fmt.Errorf("create runner Pod: %w", err)
+		if !createUncertain(err) {
+			return l.rollback(ref, nil, cause)
 		}
-		var h *kubeHandle
-		if status, ok := errors.AsType[*kubeError](err); !ok || status.code >= 500 || status.code == http.StatusRequestTimeout {
-			h = l.observe(l.ctx, &kubeHandle{name: podName, attempt: attempt})
-		}
-		return h, fmt.Errorf("create runner Pod: %w", err)
+		h.attempt = ref.attempt
+		return l.rollback(ref, l.observe(l.ctx, h), cause)
 	}
 
-	// Let the garbage collector delete the Secret together with the Pod.
-	patch := map[string]any{"metadata": map[string]any{"ownerReferences": []map[string]any{{
-		"apiVersion": "v1", "kind": "Pod", "name": podName, "uid": pod.Metadata.UID,
-	}}}}
-	if _, err := l.api.patch(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+podName, patch); err != nil {
-		l.logger.Warn("Set Secret owner failed", slog.String("pod", podName), slog.Any("error", err))
+	h.uid = pod.Metadata.UID
+	h.created = podCreationTime(pod.Metadata)
+	l.observe(l.ctx, h)
+	if err := l.setSecretOwner(ctx, ref, pod.Metadata.UID); err != nil {
+		return l.rollback(ref, h, fmt.Errorf("set JIT Secret owner: %w", err))
 	}
-	return l.trackPod(l.ctx, podName, pod.Metadata.UID), nil
+	close(h.secretReady)
+	return h, nil
+}
+
+func createUncertain(err error) bool {
+	status, ok := errors.AsType[*kubeError](err)
+	return !errors.Is(err, errNotFound) && (!ok || status.code >= 500 || status.code == http.StatusRequestTimeout)
 }
 
 func (l *KubeLauncher) labels(podName string) map[string]string {
@@ -339,14 +354,18 @@ func inClusterAPI() (*kubeAPI, string, error) {
 }
 
 func (k *kubeAPI) do(ctx context.Context, method, path string, body any) ([]byte, error) {
-	return k.send(ctx, method, path, "application/json", body)
+	return k.send(ctx, method, path, "application/json", "application/json, */*", body)
 }
 
-func (k *kubeAPI) patch(ctx context.Context, path string, body any) ([]byte, error) {
-	return k.send(ctx, http.MethodPatch, path, "application/merge-patch+json", body)
+func (k *kubeAPI) requestSecret(ctx context.Context, method, path string, body any) ([]byte, error) {
+	contentType := "application/json"
+	if method == http.MethodPatch {
+		contentType = "application/json-patch+json"
+	}
+	return k.send(ctx, method, path, contentType, "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1", body)
 }
 
-func (k *kubeAPI) send(ctx context.Context, method, path, contentType string, body any) ([]byte, error) {
+func (k *kubeAPI) send(ctx context.Context, method, path, contentType, accept string, body any) ([]byte, error) {
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -365,7 +384,7 @@ func (k *kubeAPI) send(ctx context.Context, method, path, contentType string, bo
 		return nil, fmt.Errorf("read service account token: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
-	req.Header.Set("Accept", "application/json, */*")
+	req.Header.Set("Accept", accept)
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -403,6 +422,19 @@ type podState struct {
 	metadata      objectMeta
 }
 
+type containerStatus struct {
+	Name  string `json:"name"`
+	State struct {
+		Waiting *struct {
+			Reason string `json:"reason"`
+		} `json:"waiting"`
+		Terminated *struct {
+			ExitCode int    `json:"exitCode"`
+			Reason   string `json:"reason"`
+		} `json:"terminated"`
+	} `json:"state"`
+}
+
 func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, error) {
 	b, err := k.do(ctx, http.MethodGet, "/api/v1/namespaces/"+ns+"/pods/"+name, nil)
 	if err != nil {
@@ -411,35 +443,57 @@ func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, err
 	var p struct {
 		Metadata objectMeta `json:"metadata"`
 		Status   struct {
-			Phase             string `json:"phase"`
-			Reason            string `json:"reason"`
-			ContainerStatuses []struct {
-				State struct {
-					Terminated *struct {
-						ExitCode int    `json:"exitCode"`
-						Reason   string `json:"reason"`
-					} `json:"terminated"`
-				} `json:"state"`
-			} `json:"containerStatuses"`
+			Phase      string `json:"phase"`
+			Reason     string `json:"reason"`
+			Conditions []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+				Reason string `json:"reason"`
+			} `json:"conditions"`
+			InitContainerStatuses []containerStatus `json:"initContainerStatuses"`
+			ContainerStatuses     []containerStatus `json:"containerStatuses"`
 		} `json:"status"`
 	}
 	if err := json.Unmarshal(b, &p); err != nil {
 		return podState{}, err
 	}
 	st := podState{metadata: p.Metadata, phase: p.Status.Phase, reason: p.Status.Reason}
-	for _, c := range p.Status.ContainerStatuses {
-		if t := c.State.Terminated; t != nil {
-			st.reason = fmt.Sprintf("%s (exit %d)", t.Reason, t.ExitCode)
+	if st.reason == "" {
+		st.reason = st.phase
+	}
+	if st.phase == "Pending" {
+		for _, condition := range p.Status.Conditions {
+			if condition.Type == "PodScheduled" && condition.Status == "False" && condition.Reason != "" {
+				st.reason = condition.Reason
+				return st, nil
+			}
+		}
+		for _, statuses := range [][]containerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+			for _, c := range statuses {
+				if w := c.State.Waiting; w != nil && w.Reason != "" {
+					st.reason = w.Reason
+					return st, nil
+				}
+			}
+		}
+		return st, nil
+	}
+	// A failed init container can prevent the runner from starting at all.
+	for i, statuses := range [][]containerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for _, c := range statuses {
+			t := c.State.Terminated
+			if t == nil || i == 0 && t.ExitCode == 0 {
+				continue
+			}
+			if t.Reason != "" {
+				st.reason = t.Reason
+			}
+			st.reason = fmt.Sprintf("%s (exit %d)", st.reason, t.ExitCode)
+			if i == 0 && c.Name != "" {
+				st.reason = c.Name + ": " + st.reason
+			}
+			return st, nil
 		}
 	}
 	return st, nil
-}
-
-// podLogTail returns the last lines of the runner container log for error reports.
-func (k *kubeAPI) podLogTail(ctx context.Context, ns, name string) string {
-	b, err := k.send(ctx, http.MethodGet, "/api/v1/namespaces/"+ns+"/pods/"+name+"/log?container=runner&tailLines=5", "", nil)
-	if err != nil {
-		return "log unavailable: " + err.Error()
-	}
-	return strings.Join(strings.Fields(strings.TrimSpace(string(b))), " ")
 }

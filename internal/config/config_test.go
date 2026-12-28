@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
@@ -43,6 +44,29 @@ func TestParseRejects(t *testing.T) {
 	}
 	if _, err := Parse(nil, env(map[string]string{"GVX_RUNNER_URL": "https://github.com/o", "GVX_RUNNER_NAME": "n"})); err == nil {
 		t.Error("missing credentials accepted")
+	}
+}
+
+func TestKubeStartupTimeout(t *testing.T) {
+	settings := map[string]string{"GVX_RUNNER_URL": "https://github.com/o/r", "GVX_RUNNER_NAME": "n", "GITHUB_TOKEN": "t", "GVX_RUNNER_BACKEND": "kubernetes"}
+	parse := func(want time.Duration, args ...string) {
+		t.Helper()
+		c, err := Parse(args, env(settings))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.KubeOptions().StartupTimeout; got != want {
+			t.Errorf("startup timeout = %s, want %s", got, want)
+		}
+	}
+	parse(5 * time.Minute)
+	settings["GVX_RUNNER_KUBE_STARTUP_TIMEOUT"] = "7m"
+	parse(7 * time.Minute)
+	parse(90*time.Second, "--kube-startup-timeout=90s")
+	for _, invalid := range []string{"0", "-1s"} {
+		if _, err := Parse([]string{"--kube-startup-timeout=" + invalid}, env(settings)); err == nil {
+			t.Errorf("accepted timeout %q", invalid)
+		}
 	}
 }
 

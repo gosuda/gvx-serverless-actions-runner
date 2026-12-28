@@ -70,6 +70,7 @@ type Config struct {
 
 	// Backend selection and Kubernetes pod settings.
 	Backend             string
+	KubeStartupTimeout  time.Duration
 	KubeNamespace       string
 	KubeImage           string
 	KubeServiceAccount  string
@@ -128,6 +129,7 @@ func Parse(args []string, getenv func(string) string) (*Config, error) {
 
 	var nodeSelector string
 	fs.StringVar(&c.Backend, "backend", BackendLocal, "sandbox backend: local (rungvx child processes) or kubernetes (one Pod per runner)")
+	fs.DurationVar(&c.KubeStartupTimeout, "kube-startup-timeout", sandbox.DefaultKubeStartupTimeout, "time for a runner Pod to reach Running, including scheduling and image pulls")
 	fs.StringVar(&c.KubeNamespace, "kube-namespace", "", "namespace of runner Pods (defaults to the controller's namespace)")
 	fs.StringVar(&c.KubeImage, "kube-image", "", "image of runner Pods; it must contain rungvx (defaults to the controller image)")
 	fs.StringVar(&c.KubeServiceAccount, "kube-service-account", "", "service account of runner Pods (its token is never mounted)")
@@ -275,6 +277,9 @@ func (c *Config) Validate() error {
 	if c.Backend != BackendLocal && c.Backend != BackendKubernetes {
 		return fmt.Errorf("--backend must be %q or %q, got %q", BackendLocal, BackendKubernetes, c.Backend)
 	}
+	if c.Backend == BackendKubernetes && c.KubeStartupTimeout <= 0 {
+		return errors.New("--kube-startup-timeout must be positive")
+	}
 	if c.PidsLimit < 0 {
 		return fmt.Errorf("--pids-limit must be >= 0, got %d", c.PidsLimit)
 	}
@@ -406,6 +411,7 @@ func (c *Config) SandboxOptions() sandbox.Options {
 // KubeOptions returns the runner Pod settings.
 func (c *Config) KubeOptions() sandbox.KubeOptions {
 	return sandbox.KubeOptions{
+		StartupTimeout:  c.KubeStartupTimeout,
 		Namespace:       c.KubeNamespace,
 		Image:           c.KubeImage,
 		ServiceAccount:  c.KubeServiceAccount,
