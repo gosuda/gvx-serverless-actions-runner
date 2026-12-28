@@ -57,27 +57,31 @@ finish() {
   status=$?
   trap - EXIT
   trap '' HUP INT TERM
-  failed=0
+  service_failed=0
+  files_failed=0
   if [ "$rollback" = 1 ]; then
     echo "Installation failed, restoring the previous installation" >&2
     if [ "$starting" = 1 ] && launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-      launchctl bootout "$DOMAIN/$LABEL" || failed=1
+      launchctl bootout "$DOMAIN/$LABEL" || service_failed=1
     fi
-    restore "$BIN_STAGE/rungvx" "$PREFIX/rungvx" || failed=1
-    restore "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner" || failed=1
-    restore "$PLIST_STAGE/unit" "$PLIST" || failed=1
-    if [ "$created_env" = 1 ]; then rm -f "$ENV_FILE" || failed=1; fi
+    restore "$BIN_STAGE/rungvx" "$PREFIX/rungvx" || files_failed=1
+    restore "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner" || files_failed=1
+    restore "$PLIST_STAGE/unit" "$PLIST" || files_failed=1
+    if [ "$created_env" = 1 ]; then rm -f "$ENV_FILE" || files_failed=1; fi
     if [ "$running" = 1 ]; then
       if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-        launchctl bootstrap "$DOMAIN" "$PLIST" || failed=1
+        launchctl bootstrap "$DOMAIN" "$PLIST" || service_failed=1
       fi
-      wait_for_agent || failed=1
+      wait_for_agent || service_failed=1
     fi
   fi
-  if [ "$failed" = 1 ]; then
-    echo "Rollback incomplete. Check the service and backups in $BIN_STAGE and $PLIST_STAGE" >&2
+  if [ "$files_failed" = 1 ]; then
+    echo "File rollback incomplete" >&2
   else
     rm -rf "$BIN_STAGE" "$PLIST_STAGE"
+    if [ "$service_failed" = 1 ]; then
+      echo "Files restored, but the previous launchd agent state could not be restored" >&2
+    fi
   fi
   rm -rf "$TMP"
   exit "$status"
@@ -121,7 +125,10 @@ stage() {
 restore() {
   [ ! -e "$1" ] || return 0  # The rename never happened.
   if [ -e "$1.old" ] || [ -L "$1.old" ]; then
-    mv -f "$1.old" "$2"
+    if ! mv -f "$1.old" "$2"; then
+      echo "Cannot restore $2. Backup kept at $1.old" >&2
+      return 1
+    fi
   else
     rm -f "$2"
   fi

@@ -40,11 +40,16 @@ instances() {
   while read -r unit _; do
     case "$unit" in
       gvx-actions-runner@?*.service)
-        systemctl "$1" "$unit" || result=1
-        if [ "$1" = start ]; then systemctl is-active --quiet "$unit" || result=1; fi ;;
+        systemctl "$@" "$unit" || result=1 ;;
     esac
   done < "$TMP/active"
   return "$result"
+}
+
+start_instances() {
+  instances start || return 1
+  # An earlier instance can exit while a later one is starting.
+  instances is-active --quiet
 }
 
 TMP=$(mktemp -d)
@@ -57,21 +62,25 @@ finish() {
   status=$?
   trap - EXIT
   trap '' HUP INT TERM
-  failed=0
+  service_failed=0
+  files_failed=0
   if [ "$rollback" = 1 ]; then
     echo "Installation failed, restoring the previous installation" >&2
-    if [ "$starting" = 1 ]; then instances stop || failed=1; fi
-    restore "$BIN_STAGE/rungvx" "$PREFIX/rungvx" || failed=1
-    restore "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner" || failed=1
-    restore "$UNIT_STAGE/unit" "$UNIT" || failed=1
-    if [ "$created_env" = 1 ]; then rm -f "$ENV_FILE" || failed=1; fi
-    systemctl daemon-reload || failed=1
-    instances start || failed=1
+    if [ "$starting" = 1 ]; then instances stop || service_failed=1; fi
+    restore "$BIN_STAGE/rungvx" "$PREFIX/rungvx" || files_failed=1
+    restore "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner" || files_failed=1
+    restore "$UNIT_STAGE/unit" "$UNIT" || files_failed=1
+    if [ "$created_env" = 1 ]; then rm -f "$ENV_FILE" || files_failed=1; fi
+    systemctl daemon-reload || service_failed=1
+    start_instances || service_failed=1
   fi
-  if [ "$failed" = 1 ]; then
-    echo "Rollback incomplete. Check the service and backups in $BIN_STAGE and $UNIT_STAGE" >&2
+  if [ "$files_failed" = 1 ]; then
+    echo "File rollback incomplete" >&2
   else
     rm -rf "$BIN_STAGE" "$UNIT_STAGE"
+    if [ "$service_failed" = 1 ]; then
+      echo "Files restored, but the previous systemd service state could not be restored" >&2
+    fi
   fi
   rm -rf "$TMP"
   exit "$status"
@@ -115,7 +124,10 @@ stage() {
 restore() {
   [ ! -e "$1" ] || return 0  # The rename never happened.
   if [ -e "$1.old" ] || [ -L "$1.old" ]; then
-    mv -f "$1.old" "$2"
+    if ! mv -f "$1.old" "$2"; then
+      echo "Cannot restore $2. Backup kept at $1.old" >&2
+      return 1
+    fi
   else
     rm -f "$2"
   fi
@@ -186,7 +198,7 @@ if [ ! -e "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
 fi
 systemctl daemon-reload
 starting=1
-instances start
+start_instances
 rollback=0
 
 cat <<MSG

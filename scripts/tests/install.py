@@ -50,7 +50,10 @@ case "$cmd" in
     case "$last" in
       "$BIN/rungvx"|"$BIN/gvx-actions-runner"|"$UNIT"|"$ENVFILE")
         echo "write $last" >> "$LOG"
-        if [ "$FAULT" = replace ] && [ "$last" = "$BIN/gvx-actions-runner" ] && [ ! -f "$ROOT/failed" ]; then
+        if [ "$FAULT" = rollback-file ] && [ -f "$ROOT/failed" ] && [ "$last" = "$BIN/rungvx" ]; then
+          exit 18
+        fi
+        if { [ "$FAULT" = replace ] || [ "$FAULT" = rollback-file ]; } && [ "$last" = "$BIN/gvx-actions-runner" ] && [ ! -f "$ROOT/failed" ]; then
           touch "$ROOT/failed"
           exit 17
         fi ;;
@@ -89,11 +92,16 @@ case "$cmd" in
                   exit 0
                 fi
               fi
+              if [ "$FAULT" = rollback-start ]; then exit 0; fi
               if { [ "$FAULT" = inactive ] || [ "$FAULT" = timeout ]; } && [ ! -f "$ROOT/failed" ]; then
                 touch "$ROOT/failed"
                 exit 0
               fi
               touch "$ROOT/running/$service"
+              if [ "$FAULT" = late-stop ] && [ "$service" = gvx-actions-runner@two.service ] && [ ! -f "$ROOT/failed" ]; then
+                rm -f "$ROOT/running/gvx-actions-runner@one.service"
+                touch "$ROOT/failed"
+              fi
               if [ "$FAULT" = restart ] && [ ! -f "$ROOT/failed" ]; then
                 touch "$ROOT/failed"
                 exit 19
@@ -193,7 +201,8 @@ class Installer(unittest.TestCase):
                     ),
                 )
                 self.assertEqual(list((root / "tmp").iterdir()), [])
-                self.assertEqual(list(root.rglob(".gvx-install.*")), [])
+                if fault != "rollback-file":
+                    self.assertEqual(list(root.rglob(".gvx-install.*")), [])
                 return result, log.read_text()
 
             unit.parent.mkdir(parents=True)
@@ -230,6 +239,20 @@ class Installer(unittest.TestCase):
             old = [file.read_bytes() for file in files]
             result, events = invoke()
             message = result.stderr + events
+            if fault == "rollback-file":
+                self.assertNotEqual(result.returncode, 0, message)
+                backups = list(binary.glob(".gvx-install.*/rungvx.old"))
+                self.assertEqual(len(backups), 1)
+                self.assertEqual(backups[0].read_bytes(), old[0])
+                self.assertIn(str(backups[0]), result.stderr)
+                return
+            if fault == "rollback-start":
+                self.assertNotEqual(result.returncode, 0, message)
+                self.assertEqual([file.read_bytes() for file in files], old)
+                self.assertEqual(events.count("bootstrap mac" if mac else "start gvx-actions-runner@one"), 2)
+                self.assertIn("Files restored", result.stderr)
+                self.assertNotIn("backups", result.stderr)
+                return
             self.assertCountEqual(
                 [p.name for p in (root / "running").iterdir()], services if running else [], message
             )
@@ -251,7 +274,7 @@ class Installer(unittest.TestCase):
                     self.assertNotRegex(events, r"stop |bootout |bootstrap |start ")
                 return
             self.assertNotEqual(result.returncode, 0, message)
-            if fault in ("replace", "restart", "inactive", "timeout"):
+            if fault in ("replace", "restart", "inactive", "timeout", "late-stop"):
                 self.assertTrue((root / "failed").exists(), message)
                 self.assertIn(f"write {files[0]}", events)
                 if running:
@@ -276,12 +299,16 @@ class Installer(unittest.TestCase):
                 "template",
                 "replace",
                 "restart",
+                "rollback-file",
+                "rollback-start",
                 "inactive",
                 "fresh",
                 "update",
             ]
             if target[0] == "darwin":
                 faults.extend(["lint", "delayed", "timeout"])
+            else:
+                faults.append("late-stop")
             for fault in faults:
                 with self.subTest(target=target, fault=fault):
                     self.run_case(*target, fault)

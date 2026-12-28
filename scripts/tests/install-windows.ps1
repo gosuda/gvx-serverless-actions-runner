@@ -29,24 +29,46 @@ function sc.exe {
   if ($args[0] -eq 'delete') { $mock.status = 'Absent' }
   $global:LASTEXITCODE = 0
 }
+function Get-Acl($LiteralPath) {
+  return [pscustomobject]@{ Access = $mock.acls[$LiteralPath] }
+}
+function Set-Acl($LiteralPath, $AclObject) {
+  $mock.acls[$LiteralPath] = $AclObject.Access
+}
 function icacls.exe {
   $mock.events += 'acl'
+  $mock.acls[$args[0]] = $args[1..($args.Count - 1)] -join '|'
+  if ($fault -eq 'cache-acl' -and (Split-Path -Leaf $args[0]) -eq 'demo') {
+    $mock.injected = $true
+    $global:LASTEXITCODE = 1
+    return
+  }
   $global:LASTEXITCODE = 0
 }
 function Get-Service {
   if ($mock.status -eq 'Absent') { return }
-  $svc = [pscustomobject]@{ Status = $mock.status }
+  $svc = [pscustomobject]@{ Status = $mock.status; DisplayName = $mock.display }
   $svc | Add-Member ScriptMethod WaitForStatus {
     param($expected, $timeout)
     Assert ($mock.status -eq $expected) "Expected $expected"
   }
   return $svc
 }
-function New-Service($Name, $BinaryPathName) {
+function New-Service($Name, $BinaryPathName, $DisplayName) {
   $mock.events += 'create'
   $mock.path = $BinaryPathName
   $mock.status = 'Stopped'
+  $mock.display = $DisplayName
+  if ($fault -in 'partial', 'concurrent') {
+    $mock.injected = $true
+    if ($fault -eq 'concurrent') {
+      $mock.display = 'gvx GitHub Actions runner (demo)'
+      $mock.status = 'Running'
+    }
+    throw 'Service creation failed after registration'
+  }
 }
+function Set-Service($Name, $DisplayName) { $mock.display = $DisplayName }
 function Stop-Service {
   $mock.events += 'stop'
   $mock.status = 'Stopped'
@@ -115,7 +137,8 @@ function Test-Install($arch, $initial, $fault) {
   $config = Join-Path $data 'demo.env'
   $params = @{ Name = 'demo'; InstallDir = $install; DataDir = $data }
   if ($fault -ne 'fresh') { $params.Version = 'v2'; $params.RungvxVersion = 'v1' }
-  $mock = @{ status = $initial; path = 'previous path'; events = @() }
+  $mock = @{ status = $initial; path = 'previous path'; events = @(); acls = @{} }
+  $mock.acls[$config] = 'original inherited permissions'
   $custom = "# custom`r`nGVX_RUNNER_NAME=demo  `r`n# no trailing newline"
   try {
     if ($initial -ne 'Absent') {
@@ -126,10 +149,23 @@ function Test-Install($arch, $initial, $fault) {
     }
     $errorMessage = $null
     try { & $installer @params *> $null } catch { $errorMessage = $_.Exception.Message }
-    if ($fault -eq 'sc') {
+    if ($fault -in 'sc', 'partial', 'concurrent') {
       Assert ($errorMessage -and $mock.injected) 'No service configuration failure'
-      Assert ($mock.status -eq 'Absent') 'Failed first install left a service'
+      if ($fault -eq 'concurrent') {
+        Assert ($mock.status -eq 'Running' -and $mock.display -eq 'gvx GitHub Actions runner (demo)') 'Touched another service'
+        Assert (-not ($mock.events -match '^(sc |start|stop|acl)')) 'Changed a concurrent installation'
+      } else {
+        Assert ($mock.status -eq 'Absent') 'Failed first install left a service'
+      }
       foreach ($file in ($live + $config)) { Assert (-not (Test-Path -LiteralPath $file)) 'Left a new file' }
+      if ($fault -eq 'partial') {
+        $fault = 'retry'
+        $mock.events = @()
+        & $installer @params *> $null
+        $settings = ($mock.events -match '^sc ') -join ','
+        Assert ($settings -eq 'sc config,sc sidtype,sc failure,sc failureflag') 'Incomplete retry policy'
+        Assert ($mock.status -eq 'Stopped') 'Retry should wait for credentials'
+      }
       Write-Host "PASS $case"
       return
     }
@@ -154,6 +190,9 @@ function Test-Install($arch, $initial, $fault) {
       Assert (-not $errorMessage) $errorMessage
       Assert ($mock.events -contains 'fetch RUNGVX_VERSION') 'No pinned release lookup'
       Assert ($mock.status -eq 'Stopped') 'New service should wait for credentials'
+      Assert ($mock.display -eq 'gvx GitHub Actions runner (demo)') 'Wrong service display name'
+      $restricted = '/inheritance:r|/grant:r|*S-1-5-32-544:F|*S-1-5-18:F|NT SERVICE\gvx-actions-runner-demo:R'
+      Assert ($mock.acls[$config] -eq $restricted) 'New env permissions were not restricted'
       Assert ((Get-Content -Raw $config) -match 'GVX_RUNNER_NAME=demo') 'Missing initial env file'
       foreach ($file in $live) { Assert ([IO.File]::ReadAllText($file) -eq 'new') 'Missing binary' }
       [IO.File]::WriteAllText($config, $custom)
@@ -164,7 +203,7 @@ function Test-Install($arch, $initial, $fault) {
       Assert ([IO.File]::ReadAllText($live[1]) -eq 'local') 'Local build was not installed'
     } else {
       Assert ($null -ne $errorMessage) 'Expected installation to fail'
-      if ($fault -in 'replace', 'restart', 'config') {
+      if ($fault -in 'replace', 'restart', 'config', 'cache-acl') {
         Assert $mock.injected $errorMessage
         Assert ($mock.events -contains 'write rungvx.exe') 'First replacement never happened'
       } else {
@@ -177,6 +216,7 @@ function Test-Install($arch, $initial, $fault) {
       }
       Assert ($mock.status -eq $initial) 'Service state changed'
       Assert ($mock.path -eq 'previous path') 'Service path changed'
+      Assert ($mock.acls[$config] -eq 'original inherited permissions') 'Env permissions changed'
       $after = (Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash
       Assert (($before -join ',') -eq ($after -join ',')) 'Binary hashes changed'
     }
@@ -191,11 +231,13 @@ function Test-Install($arch, $initial, $fault) {
 $originalArch = $env:PROCESSOR_ARCHITECTURE
 try {
   foreach ($arch in 'AMD64', 'ARM64') {
-    foreach ($fault in 'download', 'checksum', 'path', 'layout', 'duplicate', 'replace', 'config', 'restart', 'update', 'sums') {
+    foreach ($fault in 'download', 'checksum', 'path', 'layout', 'duplicate', 'replace', 'config', 'restart', 'cache-acl', 'update', 'sums') {
       Test-Install $arch Running $fault
     }
     Test-Install $arch Stopped replace
     Test-Install $arch Stopped update
+    Test-Install $arch Absent partial
+    Test-Install $arch Absent concurrent
     Test-Install $arch Absent sc
     Test-Install $arch Absent fresh
   }

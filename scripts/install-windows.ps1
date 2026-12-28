@@ -143,6 +143,8 @@ function Set-ServicePath([string]$Path) {
 }
 
 function Invoke-Acl([string[]]$AclArgs) {
+  # Even a failed icacls call can partially apply its changes.
+  $aclTargets.Add($AclArgs[0])
   & icacls.exe @AclArgs | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Cannot set permissions on $($AclArgs[0])" }
 }
@@ -222,7 +224,16 @@ try {
     if (-not $oldBin) { throw "Cannot read the command line for $Service" }
   }
   $wasRunning = $existing -and $existing.Status -eq 'Running'
+  $configureAccess = -not $existing -or $newEnv -or $bin -cne $oldBin
+  $oldAcls = @{}
+  $aclTargets = [Collections.Generic.List[string]]::new()
+  if ($configureAccess) {
+    foreach ($target in $EnvFile, $instanceCache, $LogDir) {
+      if (Test-Path -LiteralPath $target) { $oldAcls[$target] = Get-Acl -LiteralPath $target }
+    }
+  }
   $changed = @()
+  $creationMarker = $null
   $created = $createdEnv = $pathChanged = $starting = $false
   try {
     if ($wasRunning) { Stop-Runner }
@@ -237,7 +248,11 @@ try {
     }
 
     if (-not $existing) {
-      New-Service -Name $Service -BinaryPathName $bin -DisplayName "gvx GitHub Actions runner ($Name)" `
+      # New-Service can throw after SCM registration. The initial display
+      # name identifies our service even if creation never returns.
+      $displayName = "gvx GitHub Actions runner ($Name)"
+      $creationMarker = "$displayName [$([Guid]::NewGuid())]"
+      New-Service -Name $Service -BinaryPathName $bin -DisplayName $creationMarker `
         -Description 'Scale-to-zero GitHub Actions runners in gvx sandboxes' -StartupType Automatic | Out-Null
       $created = $true
       # A per-service virtual account: no password, no rights beyond the ACLs below.
@@ -250,7 +265,7 @@ try {
       $pathChanged = $true
       Set-ServicePath $bin
     }
-    if ($created -or $newEnv -or $pathChanged) {
+    if ($configureAccess) {
       Invoke-Acl @($EnvFile, '/inheritance:r', '/grant:r', '*S-1-5-32-544:F', '*S-1-5-18:F', "${Account}:R")
       Invoke-Acl @($instanceCache, '/grant', "${Account}:(OI)(CI)M")
       Invoke-Acl @($LogDir, '/grant', "${Account}:(OI)(CI)M")
@@ -259,14 +274,24 @@ try {
       $starting = $true
       Start-Runner
     }
+    if ($created) { Set-Service -Name $Service -DisplayName $displayName }
   } catch {
     $failure = $_
     $problems = [Collections.Generic.List[string]]::new()
     function Restore([scriptblock]$Step) {
       try { & $Step } catch { $problems.Add($_.Exception.Message) }
     }
-    if ($starting) { Restore { Stop-Runner } }
-    if ($created) { Restore { Invoke-Sc @('delete', $Service) } }
+    if ($creationMarker) {
+      Restore {
+        $registered = Get-Service -Name $Service -ErrorAction SilentlyContinue
+        if ($registered -and $registered.DisplayName -ceq $creationMarker) {
+          if ($starting) { Stop-Runner }
+          Invoke-Sc @('delete', $Service)
+        }
+      }
+    } elseif ($starting) {
+      Restore { Stop-Runner }
+    }
     if ($pathChanged) { Restore { Set-ServicePath $oldBin } }
     foreach ($file in $changed) {
       Restore {
@@ -277,6 +302,11 @@ try {
         } elseif (Test-Path -LiteralPath $dest) {
           Remove-Item -LiteralPath $dest -Force
         }
+      }
+    }
+    foreach ($target in $aclTargets) {
+      if ($oldAcls.ContainsKey($target)) {
+        Restore { Set-Acl -LiteralPath $target -AclObject $oldAcls[$target] }
       }
     }
     if ($createdEnv) { Restore { Remove-Item -LiteralPath $EnvFile -Force } }
