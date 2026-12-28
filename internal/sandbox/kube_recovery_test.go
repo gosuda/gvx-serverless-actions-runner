@@ -66,6 +66,8 @@ func TestRestartWaitsForInventoryAndConfirmedPodExit(t *testing.T) {
 					b, _ := json.Marshal(map[string]any{"items": []podInfo{pod}})
 					return kubeReply(200, string(b))
 				}
+			case r.Method == http.MethodPatch && r.URL.Query().Get("dryRun") == "All" && gone.Load():
+				return kubeReply(404, "") // the owned Secret was garbage collected
 			case r.Method == http.MethodDelete:
 				deletes.Add(1)
 				if gone.Load() {

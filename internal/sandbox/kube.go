@@ -25,16 +25,17 @@ import (
 const KubeCacheDir = "/cache"
 
 const (
-	saDir             = "/var/run/secrets/kubernetes.io/serviceaccount"
-	labelName         = "app.kubernetes.io/name"
-	labelComponent    = "app.kubernetes.io/component"
-	labelScaleSet     = "gvx.gosuda.org/scale-set"
-	labelRunner       = "gvx.gosuda.org/runner"
-	jitSecretKey      = "jitconfig"
-	pollInterval      = 3 * time.Second
-	annotationOwner   = "gvx.gosuda.org/owner"
-	annotationAttempt = "gvx.gosuda.org/attempt"
-	runnerUID         = 65532
+	saDir               = "/var/run/secrets/kubernetes.io/serviceaccount"
+	labelName           = "app.kubernetes.io/name"
+	labelComponent      = "app.kubernetes.io/component"
+	labelScaleSet       = "gvx.gosuda.org/scale-set"
+	labelRunner         = "gvx.gosuda.org/runner"
+	jitSecretKey        = "jitconfig"
+	pollInterval        = 3 * time.Second
+	annotationOwner     = "gvx.gosuda.org/owner"
+	annotationAttempt   = "gvx.gosuda.org/attempt"
+	annotationSecretUID = "gvx.gosuda.org/secret-uid"
+	runnerUID           = 65532
 )
 
 // DefaultKubeStartupTimeout is an initial limit for scheduling and image pulls.
@@ -141,6 +142,8 @@ func (l *KubeLauncher) Start(ctx context.Context, name, jitConfig string) (*kube
 		return l.rollback(ref, nil, cause)
 	}
 
+	// Preserve identity across a restart between Pod creation and owner PATCH.
+	annotations[annotationSecretUID] = ref.uid
 	spec := l.podSpec(podName, name, labels)
 	spec["metadata"].(map[string]any)["annotations"] = annotations
 	podBody, err := l.api.do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", spec)

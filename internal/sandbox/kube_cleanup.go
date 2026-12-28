@@ -50,13 +50,14 @@ type podInfo struct {
 }
 
 type kubeHandle struct {
-	name, uid  string
-	created    time.Time
-	attempt    string // only needed when the create response was lost
-	readOnly   bool
-	done, stop chan struct{}
-	once       sync.Once
-	err        error
+	name, uid       string
+	created         time.Time
+	attempt         string // only needed when the create response was lost
+	recoveredSecret *jitSecret
+	readOnly        bool
+	done, stop      chan struct{}
+	once            sync.Once
+	err             error
 }
 
 func (h *kubeHandle) Done() <-chan struct{} { return h.done }
@@ -99,7 +100,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 			if !confirmedMissing(h.uid, &missingSince) {
 				continue
 			}
-			close(h.done)
+			l.finishPod(ctx, h, false)
 			return
 		case err != nil:
 			log.Debug("Read Pod status failed", slog.Any("error", err))
@@ -114,7 +115,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 					continue
 				}
 				h.err = errors.New("Pod belongs to a different create attempt")
-				close(h.done)
+				l.finishPod(ctx, h, false)
 				return
 			}
 			h.uid = st.metadata.UID
@@ -123,7 +124,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 			if h.err == nil {
 				h.err = errors.New("Pod was replaced")
 			}
-			close(h.done)
+			l.finishPod(ctx, h, false)
 			return
 		}
 		deleting = deleting || st.metadata.DeletionTimestamp != nil
@@ -131,10 +132,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 			if st.phase == "Failed" && !h.readOnly && h.err == nil {
 				h.err = fmt.Errorf("pod failed: %s", st.reason)
 			}
-			close(h.done)
-			if !deleting && !h.readOnly {
-				l.deleteFinished(ctx, h.name, h.uid)
-			}
+			l.finishPod(ctx, h, !deleting && !h.readOnly)
 			return
 		}
 		if deleting || h.readOnly {
@@ -169,10 +167,22 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 			h.err = startup.timeoutError(log)
 		}
 		if gone {
-			close(h.done)
+			l.finishPod(ctx, h, false)
 			return
 		}
 		deleting = true
+	}
+}
+
+// Keep a recovered Pod as evidence of the Secret identity until cleanup
+// succeeds. A fresh controller must be able to retry if shutdown interrupts it.
+func (l *KubeLauncher) finishPod(ctx context.Context, h *kubeHandle, deleteFinished bool) {
+	if h.recoveredSecret != nil && !l.removeSecret(*h.recoveredSecret) {
+		return
+	}
+	close(h.done)
+	if deleteFinished {
+		l.deleteFinished(ctx, h.name, h.uid)
 	}
 }
 
@@ -326,7 +336,10 @@ func (l *KubeLauncher) recoverPods(ctx context.Context) ([]*kubeHandle, error) {
 			}
 			// Do not retain potentially large annotations across pages.
 			pod.Metadata.Labels = nil
-			pod.Metadata.Annotations = map[string]string{annotationOwner: owner}
+			pod.Metadata.Annotations = map[string]string{
+				annotationOwner: owner, annotationAttempt: m.Annotations[annotationAttempt],
+				annotationSecretUID: m.Annotations[annotationSecretUID],
+			}
 			pods = append(pods, pod)
 		}
 		if page.Metadata.Continue == "" {
@@ -342,18 +355,24 @@ func (l *KubeLauncher) recoverPods(ctx context.Context) ([]*kubeHandle, error) {
 		if legacy {
 			l.logger.Warn("Legacy Pod has no runner group identity. Verify ownership before manual cleanup", slog.String("pod", m.Name), slog.String("namespace", m.Namespace), slog.String("phase", pod.Status.Phase))
 		}
+		h := &kubeHandle{name: m.Name, uid: m.UID, readOnly: legacy}
+		if attempt := m.Annotations[annotationAttempt]; !legacy && attempt != "" {
+			h.recoveredSecret = &jitSecret{
+				name: m.Name, uid: m.Annotations[annotationSecretUID],
+				owner: m.Annotations[annotationOwner], attempt: attempt,
+			}
+		}
 		if pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
-			if !legacy && m.DeletionTimestamp == nil {
-				l.wg.Go(func() { l.deleteFinished(l.ctx, m.Name, m.UID) })
+			if !legacy {
+				h.done = make(chan struct{})
+				l.wg.Go(func() { l.finishPod(l.ctx, h, m.DeletionTimestamp == nil) })
 			}
 			continue
 		}
-		var created time.Time
 		if pod.Status.Phase == "Pending" && !legacy {
-			created = podCreationTime(m)
+			h.created = podCreationTime(m)
 		}
-		h := l.observe(l.ctx, &kubeHandle{name: m.Name, uid: m.UID, readOnly: legacy, created: created})
-		handles = append(handles, h)
+		handles = append(handles, l.observe(l.ctx, h))
 	}
 	return handles, nil
 }

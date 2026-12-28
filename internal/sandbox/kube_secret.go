@@ -12,6 +12,7 @@ import (
 
 type jitSecret struct {
 	name, uid, attempt string
+	owner              string // for recovery, verify the Pod's owner and attempt on the Secret
 }
 
 func (s jitSecret) path(ns string) string {
@@ -60,23 +61,8 @@ func (l *KubeLauncher) rollback(secret jitSecret, pod *kubeHandle, cause error) 
 	// startup (restartPolicy Never). Roll it back immediately, even during
 	// a slow deregistration, without interrupting a job already in progress.
 	l.wg.Go(func() {
-		var firstMissing time.Time
-		for {
-			err := retryKube(l.ctx, func() error { return l.api.deleteSecret(l.ctx, l.kopts.Namespace, &secret) })
-			delay := pollInterval
-			if errors.Is(err, errNotFound) {
-				if confirmedMissing(secret.uid, &firstMissing) {
-					break
-				}
-			} else if err != nil {
-				l.logger.Warn("Cannot confirm JIT Secret removal", slog.String("secret", secret.name), slog.Any("error", err))
-				delay = 30 * time.Second
-			}
-			select {
-			case <-l.ctx.Done():
-				return
-			case <-time.After(delay):
-			}
+		if !l.removeSecret(secret) {
+			return
 		}
 		if pod != nil {
 			select {
@@ -88,6 +74,28 @@ func (l *KubeLauncher) rollback(secret jitSecret, pod *kubeHandle, cause error) 
 		close(h.done)
 	})
 	return h, cause
+}
+
+func (l *KubeLauncher) removeSecret(secret jitSecret) bool {
+	var firstMissing time.Time
+	for {
+		err := retryKube(l.ctx, func() error { return l.api.deleteSecret(l.ctx, l.kopts.Namespace, &secret) })
+		delay := pollInterval
+		if errors.Is(err, errNotFound) {
+			// A recovered Pod proves the Secret POST had already succeeded.
+			if secret.owner != "" || confirmedMissing(secret.uid, &firstMissing) {
+				return true
+			}
+		} else if err != nil {
+			l.logger.Warn("Cannot confirm JIT Secret removal", slog.String("secret", secret.name), slog.Any("error", err))
+			delay = 30 * time.Second
+		}
+		select {
+		case <-l.ctx.Done():
+			return false
+		case <-time.After(delay):
+		}
+	}
 }
 
 // Use the existing patch permission for a test-only dry run. The server
@@ -108,8 +116,8 @@ func (k *kubeAPI) testSecret(ctx context.Context, ns, name, key, value string) (
 // Repeat UID-guarded DELETE until 404. A successful request can leave the
 // Secret terminating. A precondition failure alone does not prove replacement.
 func (k *kubeAPI) deleteSecret(ctx context.Context, ns string, secret *jitSecret) error {
-	if secret.uid == "" {
-		// Only a server-verified attempt can recover the UID of a lost create.
+	if secret.uid == "" || secret.owner != "" {
+		// Recover a lost create or verify an identity from the Pod inventory.
 		key := "/metadata/annotations/" + strings.ReplaceAll(annotationAttempt, "/", "~1")
 		m, err := k.testSecret(ctx, ns, secret.name, key, secret.attempt)
 		if err != nil {
@@ -120,6 +128,9 @@ func (k *kubeAPI) deleteSecret(ctx context.Context, ns string, secret *jitSecret
 		}
 		if secret.attempt == "" || m.Annotations[annotationAttempt] != secret.attempt {
 			return errors.New("cannot verify JIT Secret attempt")
+		}
+		if secret.owner != "" && (m.Annotations[annotationOwner] != secret.owner || secret.uid != "" && secret.uid != m.UID) {
+			return errNotFound
 		}
 		secret.uid = m.UID
 	}
@@ -138,7 +149,8 @@ func (k *kubeAPI) checkReplacement(ctx context.Context, ns string, secret jitSec
 		return err
 	}
 	marker := m.Annotations[annotationAttempt]
-	if (secret.uid != "" && m.UID != secret.uid) || (secret.uid == "" && secret.attempt != "" && marker != secret.attempt) {
+	if secret.uid != "" && m.UID != secret.uid ||
+		(secret.uid == "" || secret.owner != "") && secret.attempt != "" && marker != secret.attempt {
 		return errNotFound
 	}
 	return conflict

@@ -33,7 +33,7 @@ type startupAPI struct {
 	runAtDelete, readFailure, replacePod                   bool
 	keepSecret, replaceSecret                              bool
 	loseSecretReply, otherAttempt                          bool
-	secretErr, attempt                                     string
+	secretErr, attempt, secretOwner                        string
 	patchFailures, podDeleteFailures, secretDeleteFailures int
 
 	patches, podCreates, podDeletes, secretDeletes int
@@ -113,7 +113,7 @@ func (a *startupAPI) respond(r *http.Request) *http.Response {
 			if a.secretGone {
 				return kubeReply(404, "")
 			}
-			return kubeReply(200, fmt.Sprintf(`{"metadata":{"name":"runner","uid":"s1","annotations":{%q:%q}}}`, annotationAttempt, a.attempt))
+			return kubeReply(200, fmt.Sprintf(`{"metadata":{"name":"runner","uid":"s1","annotations":{%q:%q,%q:%q}}}`, annotationAttempt, a.attempt, annotationOwner, a.secretOwner))
 		}
 		a.patches++
 		a.checkPatch(r)
