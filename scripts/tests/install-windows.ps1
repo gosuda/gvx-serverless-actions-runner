@@ -1,8 +1,14 @@
 # Exercise the standalone installer with real ZIP files, isolated paths and a fake SCM.
+param([guid]$ProbeId = [guid]::Empty)
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../install-windows.ps1')
+# Use a unique host lock for this test and its child process.
+$testId = if ($ProbeId -eq [guid]::Empty) { [guid]::NewGuid() } else { $ProbeId }
+$testFile = $PSCommandPath
+$source = $source.Replace('Global\gvx-actions-runner-installer', "Global\gvx-installer-test-$testId")
 # Keep even a retained rollback backup inside this case's temporary root.
 $source = $source.Replace('[IO.Path]::GetTempPath()', '$root')
 # Bypass elevation and avoid launching a fixture .exe.
@@ -14,7 +20,7 @@ function Assert($condition, $message) {
   if (-not $condition) { throw "$case - $message. Events: $($mock.events -join ', ')" }
 }
 
-function Get-WindowsOptionalFeature { @{ State = 'Enabled' } }
+function Get-WindowsOptionalFeature { $mock.queried = $true; @{ State = 'Enabled' } }
 function Unblock-File { process {} }
 function Test-Version($path) {
   $mock.events += "version $(Split-Path -Leaf $path)"
@@ -29,7 +35,14 @@ function sc.exe {
     $global:LASTEXITCODE = 1
     return
   }
-  if ($args[0] -eq 'delete') { $mock.status = 'Absent' }
+  if ($args[0] -eq 'delete') {
+    if ($fault -eq 'overlap' -and $sharing -eq 'both') {
+      # Deleting the failed registration is the final rollback step.
+      & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $testFile -ProbeId $testId
+      $mock.probe = $LASTEXITCODE
+    }
+    $mock.status = 'Absent'
+  }
   $global:LASTEXITCODE = 0
 }
 function Get-Acl($LiteralPath) {
@@ -49,6 +62,7 @@ function icacls.exe {
   $global:LASTEXITCODE = 0
 }
 function Get-Service {
+  $mock.queried = $true
   if ($mock.status -eq 'Absent') { return }
   $svc = [pscustomobject]@{ Status = $mock.status; DisplayName = $mock.display }
   $svc | Add-Member ScriptMethod WaitForStatus {
@@ -58,6 +72,14 @@ function Get-Service {
   return $svc
 }
 function New-Service($Name, $BinaryPathName, $DisplayName, $StartupType) {
+  if ($fault -eq 'overlap') {
+    # Re-enter on this thread after snapshots, before the first registration.
+    & {
+      $mock = $second
+      $fault = 'contender'
+      try { & $installer @other *> $null } catch { $mock.failure = $_.Exception.Message }
+    }
+  }
   $mock.events += 'create'
   Assert ($StartupType -eq 'Disabled') 'Started registration before disabling the service'
   $mock.startType = $StartupType
@@ -83,7 +105,10 @@ function New-Service($Name, $BinaryPathName, $DisplayName, $StartupType) {
     throw 'Service creation failed after registration'
   }
 }
-function Set-Service($Name, $DisplayName) { $mock.display = $DisplayName }
+function Set-Service($Name, $DisplayName) {
+  if ($fault -eq 'overlap') { throw 'Display name failed' }
+  $mock.display = $DisplayName
+}
 function Stop-Service {
   $mock.events += 'stop'
   $mock.status = 'Stopped'
@@ -270,6 +295,62 @@ function Test-Install($arch, $initial, $fault) {
   }
 }
 
+function Test-Overlap($arch, $sharing) {
+  $case = "$arch overlap $sharing"
+  $env:PROCESSOR_ARCHITECTURE = $arch
+  $root = Join-Path ([IO.Path]::GetTempPath()) ("gvx-test-" + [guid]::NewGuid())
+  $params = @{ Name = 'alpha'; InstallDir = Join-Path $root 'bin'; DataDir = Join-Path $root 'data' }
+  $other = $params.Clone()
+  if ($sharing -ne 'same') { $other.Name = 'beta' }
+  if ($sharing -eq 'bin') { $other.DataDir = Join-Path $root 'other-data' }
+  if ($sharing -eq 'data') { $other.InstallDir = Join-Path $root 'other-bin' }
+  $fault = 'overlap'
+  $mock = @{ status = 'Absent'; events = @(); acls = @{} }
+  $logs = Join-Path $params.DataDir 'logs'
+  $mock.acls[$logs] = 'original log access'
+  $second = @{ status = 'Absent'; events = @(); acls = $mock.acls }
+  try {
+    $failure = $null
+    try { & $installer @params *> $null } catch { $failure = $_.Exception.Message }
+    Assert ($failure -eq 'Display name failed' -and $mock.status -eq 'Absent') 'First install did not roll back'
+    Assert ($second.failure -match 'installation is in progress' -and -not $second.queried) 'Allowed a nested install'
+    Assert ($mock.acls[$logs] -eq 'original log access') 'Failed to restore log access'
+    Assert (-not (Get-ChildItem -LiteralPath $root -Recurse -File)) 'Failed install left files'
+    if ($sharing -eq 'both') { Assert ($mock.probe -eq 0) 'Another process entered during rollback' }
+
+    # The first failure must release the lock and let the second service install normally.
+    $fault = 'retry'
+    $mock = $second
+    & $installer @other *> $null
+    Assert ($mock.status -eq 'Stopped') 'Retry should wait for credentials'
+    foreach ($exe in 'rungvx.exe', 'gvx-actions-runner.exe') {
+      Assert (Test-Path -LiteralPath (Join-Path $other.InstallDir $exe)) "Retry lost $exe"
+    }
+    Assert (Test-Path -LiteralPath (Join-Path $other.DataDir "$($other.Name).env")) 'Retry lost env'
+    Assert ($mock.acls[(Join-Path $other.DataDir 'logs')] -match "gvx-actions-runner-$($other.Name):") 'Retry lost log access'
+    Write-Host "PASS $case"
+  } finally {
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
+if ($ProbeId -ne [guid]::Empty) {
+  $case = 'cross-process overlap'
+  $root = Join-Path ([IO.Path]::GetTempPath()) ("gvx-test-" + [guid]::NewGuid())
+  $mock = @{ status = 'Absent'; events = @(); acls = @{} }
+  try {
+    foreach ($remove in $false, $true) {
+      $failure = $null
+      try { & $installer -Name probe -InstallDir $root -DataDir $root -Uninstall:$remove *> $null }
+      catch { $failure = $_.Exception.Message }
+      Assert ($failure -match 'installation is in progress' -and -not $mock.queried) 'Read shared state while busy'
+    }
+  } finally {
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  return
+}
+
 $originalArch = $env:PROCESSOR_ARCHITECTURE
 try {
   foreach ($arch in 'AMD64', 'ARM64') {
@@ -286,5 +367,6 @@ try {
     Test-Install $arch Absent shared-env
     Test-Install $arch Absent sc
     Test-Install $arch Absent fresh
+    foreach ($sharing in 'both', 'bin', 'data', 'same') { Test-Overlap $arch $sharing }
   }
 } finally { $env:PROCESSOR_ARCHITECTURE = $originalArch }

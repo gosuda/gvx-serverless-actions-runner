@@ -60,36 +60,6 @@ function Invoke-Sc([string[]]$ScArgs) {
   if ($LASTEXITCODE -ne 0) { throw "sc.exe $($ScArgs -join ' ') failed: $out" }
 }
 
-if ($Uninstall) {
-  if (Get-Service -Name $Service -ErrorAction SilentlyContinue) {
-    Stop-Service -Name $Service -Force -ErrorAction SilentlyContinue
-    (Get-Service -Name $Service).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(120))
-    Invoke-Sc @('delete', $Service)
-  }
-  if ($Purge) {
-    Remove-Item -Force -ErrorAction SilentlyContinue $EnvFile, (Join-Path $LogDir "$Name.log")
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $CacheDir $Name)
-  }
-  Write-Host "Removed $Service. Binaries in $InstallDir were kept."
-  return
-}
-
-switch ($env:PROCESSOR_ARCHITECTURE) {
-  'AMD64' { $Arch = 'amd64' }
-  'ARM64' { $Arch = 'arm64' }
-  default { throw "Unsupported architecture: $env:PROCESSOR_ARCHITECTURE" }
-}
-
-$whp = (Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform).State
-if ($whp -ne 'Enabled') {
-  if ($EnableHypervisorPlatform) {
-    Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart | Out-Null
-    Write-Warning 'Enabled HypervisorPlatform. Restart Windows before you start the service.'
-  } else {
-    Write-Warning "HypervisorPlatform is $whp. gvx needs it: rerun with -EnableHypervisorPlatform, or run Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All, then restart Windows."
-  }
-}
-
 function Get-Verified([string]$BaseUrl, [string]$Asset) {
   $file = Join-Path $Tmp $Asset
   Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Asset" -OutFile $file
@@ -149,11 +119,49 @@ function Invoke-Acl([string[]]$AclArgs) {
   if ($LASTEXITCODE -ne 0) { throw "Cannot set permissions on $($AclArgs[0])" }
 }
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$Tmp = Join-Path ([IO.Path]::GetTempPath()) ("gvx-install-" + [Guid]::NewGuid())
-New-Item -ItemType Directory -Path $Tmp | Out-Null
+# All instances can share binaries and log permissions. Hold the named handle
+# through rollback. Checking creation also rejects same-thread reentry, which
+# waiting on a mutex would allow.
+$Tmp = $null
 $keepBackup = $false
+$createdLock = $false
+$installLock = [Threading.Mutex]::new($false, 'Global\gvx-actions-runner-installer', [ref]$createdLock)
 try {
+  if (-not $createdLock) { throw 'Another gvx-actions-runner installation is in progress. Retry when it finishes.' }
+
+  if ($Uninstall) {
+    if (Get-Service -Name $Service -ErrorAction SilentlyContinue) {
+      Stop-Service -Name $Service -Force -ErrorAction SilentlyContinue
+      (Get-Service -Name $Service).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(120))
+      Invoke-Sc @('delete', $Service)
+    }
+    if ($Purge) {
+      Remove-Item -Force -ErrorAction SilentlyContinue $EnvFile, (Join-Path $LogDir "$Name.log")
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $CacheDir $Name)
+    }
+    Write-Host "Removed $Service. Binaries in $InstallDir were kept."
+    return
+  }
+
+  switch ($env:PROCESSOR_ARCHITECTURE) {
+    'AMD64' { $Arch = 'amd64' }
+    'ARM64' { $Arch = 'arm64' }
+    default { throw "Unsupported architecture: $env:PROCESSOR_ARCHITECTURE" }
+  }
+
+  $whp = (Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform).State
+  if ($whp -ne 'Enabled') {
+    if ($EnableHypervisorPlatform) {
+      Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart | Out-Null
+      Write-Warning 'Enabled HypervisorPlatform. Restart Windows before you start the service.'
+    } else {
+      Write-Warning "HypervisorPlatform is $whp. gvx needs it: rerun with -EnableHypervisorPlatform, or run Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All, then restart Windows."
+    }
+  }
+
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $stage = Join-Path ([IO.Path]::GetTempPath()) ("gvx-install-" + [Guid]::NewGuid())
+  $Tmp = (New-Item -ItemType Directory -Path $stage).FullName
   if ($Version -eq 'latest' -and -not $Binary) {
     $Version = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases/latest").tag_name
   }
@@ -339,5 +347,6 @@ try {
   Write-Host "Logs:   Get-Content -Wait $(Join-Path $LogDir "$Name.log")"
   Write-Host "Remove: .\install-windows.ps1 -Name $Name -Uninstall [-Purge]"
 } finally {
-  if (-not $keepBackup) { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
+  $installLock.Dispose()
+  if ($Tmp -and -not $keepBackup) { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
