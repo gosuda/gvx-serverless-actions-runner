@@ -90,59 +90,102 @@ if ($whp -ne 'Enabled') {
   }
 }
 
-$Tmp = Join-Path ([IO.Path]::GetTempPath()) ("gvx-install-" + [Guid]::NewGuid())
-New-Item -ItemType Directory -Path $Tmp | Out-Null
-
 function Get-Verified([string]$BaseUrl, [string]$Asset) {
   $file = Join-Path $Tmp $Asset
   Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Asset" -OutFile $file
   $sums = (Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS").Content
   if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
-  $line = ($sums -split "`n") | Where-Object { $_ -match ("\s\*?" + [Regex]::Escape($Asset) + '\s*$') } | Select-Object -First 1
-  if (-not $line) { throw "No checksum for $Asset" }
-  $want = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
-  $got = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+  $pattern = '^[0-9a-fA-F]{64}\s+\*?' + [Regex]::Escape($Asset) + '\s*$'
+  $lines = @(($sums -split "`n") | Where-Object { $_ -cmatch $pattern })
+  if ($lines.Count -ne 1) { throw "Expected one checksum for $Asset" }
+  $want = $lines[0].Substring(0, 64).ToLowerInvariant()
+  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
   if ($want -ne $got) { throw "Checksum mismatch for $Asset" }
   Write-Host "${Asset}: OK"
   return $file
 }
 
+function Expand-Binary([string]$Zip, [string]$Member, [string]$Destination) {
+  # Never let the archive choose where to write. Reject ambiguous layouts
+  # and extract only the single executable at the release's expected path.
+  $archive = [IO.Compression.ZipFile]::OpenRead($Zip)
+  try {
+    $binaryEntry = $null
+    foreach ($entry in $archive.Entries) {
+      $path = $entry.FullName.Replace('\', '/')
+      if ($path -match '^/|:|(^|/)\.\.(/|$)') { throw "Invalid ZIP path: $path" }
+      if ($path -eq $Member) {
+        if ($binaryEntry) { throw "Duplicate ZIP entry: $Member" }
+        $binaryEntry = $entry
+      }
+    }
+    if (-not $binaryEntry -or -not $binaryEntry.Length) { throw "Missing or empty ZIP entry: $Member" }
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($binaryEntry, $Destination)
+  } finally { $archive.Dispose() }
+}
+
+function Stop-Runner {
+  $current = Get-Service -Name $Service
+  if ($current.Status -ne 'Stopped') {
+    Stop-Service -Name $Service -Force
+    $current.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(120))
+  }
+}
+
+function Start-Runner {
+  Start-Service -Name $Service
+  (Get-Service -Name $Service).WaitForStatus('Running', [TimeSpan]::FromSeconds(120))
+}
+
+function Set-ServicePath([string]$Path) {
+  $result = Invoke-CimMethod -InputObject $serviceConfig -MethodName Change -Arguments @{ PathName = $Path }
+  if ($result.ReturnValue -ne 0) { throw "Cannot set $Service command line (code $($result.ReturnValue))" }
+}
+
+function Invoke-Acl([string[]]$AclArgs) {
+  & icacls.exe @AclArgs | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Cannot set permissions on $($AclArgs[0])" }
+}
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$Tmp = Join-Path ([IO.Path]::GetTempPath()) ("gvx-install-" + [Guid]::NewGuid())
+New-Item -ItemType Directory -Path $Tmp | Out-Null
+$keepBackup = $false
 try {
   if ($Version -eq 'latest' -and -not $Binary) {
     $Version = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases/latest").tag_name
   }
   $Ref = if ($Binary) { 'main' } else { $Version }
   if (-not $RungvxVersion) {
-    $RungvxVersion = (Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/$Repo/$Ref/RUNGVX_VERSION").Content
-    if ($RungvxVersion -is [byte[]]) { $RungvxVersion = [Text.Encoding]::UTF8.GetString($RungvxVersion) }
-    $RungvxVersion = $RungvxVersion.Trim()
+    $content = (Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/$Repo/$Ref/RUNGVX_VERSION").Content
+    if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
+    $RungvxVersion = $content.Trim()
+  }
+  if ($Ref -notmatch '^[a-z0-9._+-]+$' -or $RungvxVersion -notmatch '^[a-z0-9._+-]+$') {
+    throw 'Invalid release tag'
   }
 
-  New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir, $LogDir, $CacheDir | Out-Null
-  $existing = Get-Service -Name $Service -ErrorAction SilentlyContinue
-  if ($existing -and $existing.Status -ne 'Stopped') {
-    Stop-Service -Name $Service -Force
-    $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(120))
-  }
-
-  Write-Host "Installing rungvx $RungvxVersion"
-  $zip = Get-Verified "https://github.com/gfire-sigs/gvx/releases/download/$RungvxVersion" "rungvx-$RungvxVersion-windows-$Arch.zip"
-  Expand-Archive -Force -Path $zip -DestinationPath (Join-Path $Tmp 'rungvx')
-  $exe = Get-ChildItem -Recurse -Filter rungvx.exe (Join-Path $Tmp 'rungvx') | Select-Object -First 1
-  Copy-Item -Force $exe.FullName (Join-Path $InstallDir 'rungvx.exe')
-
+  $asset = "rungvx-$RungvxVersion-windows-$Arch"
+  $zip = Get-Verified "https://github.com/gfire-sigs/gvx/releases/download/$RungvxVersion" "$asset.zip"
+  Expand-Binary $zip "$asset/rungvx.exe" (Join-Path $Tmp 'rungvx.exe')
+  $runner = Join-Path $Tmp 'gvx-actions-runner.exe'
   if ($Binary) {
-    Write-Host "Installing gvx-actions-runner from $Binary"
-    Copy-Item -Force $Binary (Join-Path $InstallDir 'gvx-actions-runner.exe')
+    if (-not (Test-Path -LiteralPath $Binary -PathType Leaf)) { throw "Invalid binary: $Binary" }
+    Copy-Item -LiteralPath $Binary -Destination $runner
   } else {
-    Write-Host "Installing gvx-actions-runner $Version"
     $zip = Get-Verified "https://github.com/$Repo/releases/download/$Version" "gvx-actions-runner-$Version-windows-$Arch.zip"
-    Expand-Archive -Force -Path $zip -DestinationPath (Join-Path $Tmp 'runner')
-    Copy-Item -Force (Join-Path $Tmp 'runner\gvx-actions-runner.exe') (Join-Path $InstallDir 'gvx-actions-runner.exe')
+    Expand-Binary $zip 'gvx-actions-runner.exe' $runner
   }
-  Get-ChildItem $InstallDir -Filter *.exe | Unblock-File
+  $files = 'rungvx.exe', 'gvx-actions-runner.exe'
+  foreach ($file in $files) {
+    $exe = Join-Path $Tmp $file
+    Unblock-File -LiteralPath $exe
+    $output = & $exe version
+    if ($LASTEXITCODE -ne 0) { throw "Version check failed for $file" }
+    $output | Select-Object -First 1
+  }
 
-  $newEnv = -not (Test-Path $EnvFile)
+  $newEnv = -not (Test-Path -LiteralPath $EnvFile)
   if ($newEnv) {
     @(
       '# Every flag has a GVX_RUNNER_<FLAG> variable; run gvx-actions-runner.exe -h for the list.',
@@ -157,39 +200,103 @@ try {
       "GVX_RUNNER_CACHE_DIR=$(Join-Path $CacheDir $Name)",
       "GVX_RUNNER_RUNGVX=$(Join-Path $InstallDir 'rungvx.exe')",
       'GVX_RUNNER_HEALTH_ADDR=127.0.0.1:9469'
-    ) | Set-Content -Encoding Ascii -Path $EnvFile
+    ) | Set-Content -Encoding Ascii -LiteralPath (Join-Path $Tmp 'example.env')
   }
 
   $bin = '"{0}" --env-file "{1}" --log-file "{2}"' -f (Join-Path $InstallDir 'gvx-actions-runner.exe'), $EnvFile, (Join-Path $LogDir "$Name.log")
-  if (-not $existing) {
-    New-Service -Name $Service -BinaryPathName $bin -DisplayName "gvx GitHub Actions runner ($Name)" `
-      -Description 'Scale-to-zero GitHub Actions runners in gvx sandboxes' -StartupType Automatic | Out-Null
-  } else {
-    Invoke-Sc @('config', $Service, 'binPath=', $bin)
+  $instanceCache = Join-Path $CacheDir $Name
+  New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir, $LogDir, $instanceCache | Out-Null
+  foreach ($file in $files) {
+    $dest = Join-Path $InstallDir $file
+    if (Test-Path -LiteralPath $dest) {
+      if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "Not a file: $dest" }
+      Copy-Item -LiteralPath $dest -Destination (Join-Path $Tmp "$file.old")
+    }
   }
-  # A per-service virtual account: no password, no rights beyond the ACLs below.
-  Invoke-Sc @('config', $Service, 'obj=', $Account, 'start=', 'delayed-auto')
-  Invoke-Sc @('sidtype', $Service, 'unrestricted')
-  Invoke-Sc @('failure', $Service, 'reset=', '86400', 'actions=', 'restart/5000/restart/10000/restart/30000')
-  Invoke-Sc @('failureflag', $Service, '1')
 
-  New-Item -ItemType Directory -Force -Path (Join-Path $CacheDir $Name) | Out-Null
-  & icacls.exe $EnvFile /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' "${Account}:R" | Out-Null
-  & icacls.exe (Join-Path $CacheDir $Name) /grant "${Account}:(OI)(CI)M" | Out-Null
-  & icacls.exe $LogDir /grant "${Account}:(OI)(CI)M" | Out-Null
+  $existing = Get-Service -Name $Service -ErrorAction SilentlyContinue
+  if ($existing) {
+    if ($existing.Status -notin 'Running', 'Stopped') { throw "Cannot update while $Service is $($existing.Status)" }
+    $serviceConfig = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Service'"
+    $oldBin = $serviceConfig.PathName
+    if (-not $oldBin) { throw "Cannot read the command line for $Service" }
+  }
+  $wasRunning = $existing -and $existing.Status -eq 'Running'
+  $changed = @()
+  $created = $createdEnv = $pathChanged = $starting = $false
+  try {
+    if ($wasRunning) { Stop-Runner }
+    foreach ($file in $files) {
+      # Include the current file even when a failed copy leaves it truncated.
+      $changed += $file
+      Copy-Item -Force -LiteralPath (Join-Path $Tmp $file) -Destination (Join-Path $InstallDir $file)
+    }
+    if ($newEnv) {
+      $createdEnv = $true
+      Copy-Item -LiteralPath (Join-Path $Tmp 'example.env') -Destination $EnvFile
+    }
 
-  & (Join-Path $InstallDir 'rungvx.exe') version | Select-Object -First 1
-  & (Join-Path $InstallDir 'gvx-actions-runner.exe') version
+    if (-not $existing) {
+      New-Service -Name $Service -BinaryPathName $bin -DisplayName "gvx GitHub Actions runner ($Name)" `
+        -Description 'Scale-to-zero GitHub Actions runners in gvx sandboxes' -StartupType Automatic | Out-Null
+      $created = $true
+      # A per-service virtual account: no password, no rights beyond the ACLs below.
+      Invoke-Sc @('config', $Service, 'obj=', $Account, 'start=', 'delayed-auto')
+      Invoke-Sc @('sidtype', $Service, 'unrestricted')
+      Invoke-Sc @('failure', $Service, 'reset=', '86400', 'actions=', 'restart/5000/restart/10000/restart/30000')
+      Invoke-Sc @('failureflag', $Service, '1')
+    } elseif ($bin -cne $oldBin) {
+      # Keep the existing account, startup and recovery policy intact.
+      $pathChanged = $true
+      Set-ServicePath $bin
+    }
+    if ($created -or $newEnv -or $pathChanged) {
+      Invoke-Acl @($EnvFile, '/inheritance:r', '/grant:r', '*S-1-5-32-544:F', '*S-1-5-18:F', "${Account}:R")
+      Invoke-Acl @($instanceCache, '/grant', "${Account}:(OI)(CI)M")
+      Invoke-Acl @($LogDir, '/grant', "${Account}:(OI)(CI)M")
+    }
+    if ($wasRunning -or ($created -and -not $newEnv)) {
+      $starting = $true
+      Start-Runner
+    }
+  } catch {
+    $failure = $_
+    $problems = [Collections.Generic.List[string]]::new()
+    function Restore([scriptblock]$Step) {
+      try { & $Step } catch { $problems.Add($_.Exception.Message) }
+    }
+    if ($starting) { Restore { Stop-Runner } }
+    if ($created) { Restore { Invoke-Sc @('delete', $Service) } }
+    if ($pathChanged) { Restore { Set-ServicePath $oldBin } }
+    foreach ($file in $changed) {
+      Restore {
+        $backup = Join-Path $Tmp "$file.old"
+        $dest = Join-Path $InstallDir $file
+        if (Test-Path -LiteralPath $backup) {
+          Copy-Item -Force -LiteralPath $backup -Destination $dest
+        } elseif (Test-Path -LiteralPath $dest) {
+          Remove-Item -LiteralPath $dest -Force
+        }
+      }
+    }
+    if ($createdEnv) { Restore { Remove-Item -LiteralPath $EnvFile -Force } }
+    if ($wasRunning) {
+      Restore { if ((Get-Service -Name $Service).Status -ne 'Running') { Start-Runner } }
+    }
+    if ($problems.Count) {
+      $keepBackup = $true
+      Write-Warning "Rollback incomplete. Check backups in $Tmp. $($problems -join ' ')"
+    }
+    throw $failure
+  }
 
   if ($newEnv) {
-    Write-Host ""
     Write-Host "Wrote $EnvFile. Set GVX_RUNNER_URL and credentials, then run: Start-Service $Service"
-  } else {
-    Start-Service -Name $Service
+  } elseif ($starting) {
     Write-Host "Started $Service."
   }
   Write-Host "Logs:   Get-Content -Wait $(Join-Path $LogDir "$Name.log")"
   Write-Host "Remove: .\install-windows.ps1 -Name $Name -Uninstall [-Purge]"
 } finally {
-  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp
+  if (-not $keepBackup) { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }

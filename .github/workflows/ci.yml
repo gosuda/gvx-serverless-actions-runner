@@ -57,6 +57,9 @@ jobs:
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD\scripts\install-windows.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors; exit 1 }
+      - name: Test Windows installer rollback
+        shell: powershell
+        run: .\scripts\tests\install-windows.ps1
 
   helm:
     runs-on: depot-ubuntu-24.04
@@ -82,6 +85,7 @@ jobs:
         with:
           persist-credentials: false
       - run: shellcheck scripts/*.sh
+      - run: python3 scripts/tests/install.py
       - name: Validate the launchd plist
         run: python3 -c "import plistlib,sys; plistlib.load(open(sys.argv[1],'rb'))" deploy/launchd/dev.gosuda.gvx-actions-runner.plist
       - run: systemd-analyze verify --man=no deploy/systemd/gvx-actions-runner@.service 2>&1 | grep -v "Failed to load environment files" || true

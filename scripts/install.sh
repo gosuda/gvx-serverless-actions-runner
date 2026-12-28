@@ -30,63 +30,160 @@ case "$(uname -m)" in
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
+UNIT=/etc/systemd/system/gvx-actions-runner@.service
+ENV_FILE=/etc/gvx-actions-runner/example.env
+
+# The two binaries and template are shared by all instances. Only cycle
+# instances that were active before this install, including on rollback.
+instances() {
+  result=0
+  while read -r unit _; do
+    case "$unit" in
+      gvx-actions-runner@?*.service)
+        systemctl "$1" "$unit" || result=1
+        if [ "$1" = start ]; then systemctl is-active --quiet "$unit" || result=1; fi ;;
+    esac
+  done < "$TMP/active"
+  return "$result"
+}
+
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+BIN_STAGE=
+UNIT_STAGE=
+rollback=0
+starting=0
+created_env=0
+finish() {
+  status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  failed=0
+  if [ "$rollback" = 1 ]; then
+    echo "Installation failed, restoring the previous installation" >&2
+    if [ "$starting" = 1 ]; then instances stop || failed=1; fi
+    restore "$BIN_STAGE/rungvx" "$PREFIX/rungvx" || failed=1
+    restore "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner" || failed=1
+    restore "$UNIT_STAGE/unit" "$UNIT" || failed=1
+    if [ "$created_env" = 1 ]; then rm -f "$ENV_FILE" || failed=1; fi
+    systemctl daemon-reload || failed=1
+    instances start || failed=1
+  fi
+  if [ "$failed" = 1 ]; then
+    echo "Rollback incomplete. Check the service and backups in $BIN_STAGE and $UNIT_STAGE" >&2
+  else
+    rm -rf "$BIN_STAGE" "$UNIT_STAGE"
+  fi
+  rm -rf "$TMP"
+  exit "$status"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+
+# These scripts are also piped directly to sh. Keep the download and file
+# staging helpers self-contained in each installer.
 fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
+
+fetch_binary() {
+  fetch "$1/$2" "$TMP/archive"
+  fetch "$1/SHA256SUMS" "$TMP/sums"
+  expected=$(awk -v file="$2" '$2 == file || $2 == "*" file {print tolower($1)}' "$TMP/sums")
+  actual=$(sha256sum < "$TMP/archive")
+  [ "$expected" = "${actual%% *}" ] || { echo "Checksum mismatch for $2" >&2; exit 1; }
+
+  # Accept exactly one copy of the release member. Stream only its bytes to
+  # our own filename so an archive cannot create links or overwrite other files.
+  tar -tzf "$TMP/archive" > "$TMP/paths"
+  member=$(awk -v file="$3" '
+    /^\// || /(^|\/)\.\.(\/|$)/ || /\\/ { bad = 1 }
+    $0 == file || $0 == "./" file { name = $0; count++ }
+    END { if (bad || count != 1) exit 1; print name }
+  ' "$TMP/paths") || { echo "Invalid archive paths in $2" >&2; exit 1; }
+  tar -xOzf "$TMP/archive" "$member" > "$4"
+  [ -s "$4" ] || { echo "Empty binary in $2" >&2; exit 1; }
+}
+
+# stage MODE SOURCE STAGED DESTINATION
+# Keep the pending file and backup on the same filesystem as the destination.
+stage() {
+  install -m "$1" "$2" "$3"
+  if [ -e "$4" ] || [ -L "$4" ]; then
+    [ -f "$4" ] || { echo "Not a regular file: $4" >&2; exit 1; }
+    cp -pP "$4" "$3.old"
+  fi
+}
+
+restore() {
+  [ ! -e "$1" ] || return 0  # The rename never happened.
+  if [ -e "$1.old" ] || [ -L "$1.old" ]; then
+    mv -f "$1.old" "$2"
+  else
+    rm -f "$2"
+  fi
+}
 
 if [ "$VERSION" = latest ] && [ -z "$BINARY" ]; then
   VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
 fi
-if [ -z "$RUNGVX_VERSION" ]; then
-  if [ -n "$BINARY" ]; then
-    RUNGVX_VERSION=$(curl -fsSL "https://raw.githubusercontent.com/$REPO/main/RUNGVX_VERSION")
-  else
-    RUNGVX_VERSION=$(curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/RUNGVX_VERSION")
-  fi
-fi
+REF=$VERSION
+[ -n "$BINARY" ] && REF=main
+[ -n "$RUNGVX_VERSION" ] || RUNGVX_VERSION=$(curl -fsSL "https://raw.githubusercontent.com/$REPO/$REF/RUNGVX_VERSION")
+for tag in "$REF" "$RUNGVX_VERSION"; do
+  case "$tag" in ''|*[!a-zA-Z0-9._+-]*) echo "Invalid release tag" >&2; exit 1 ;; esac
+done
 
-echo "Installing rungvx $RUNGVX_VERSION"
-A="rungvx-${RUNGVX_VERSION}-linux-${ARCH}.tar.gz"
-fetch "https://github.com/gfire-sigs/gvx/releases/download/${RUNGVX_VERSION}/${A}" "$TMP/$A"
-fetch "https://github.com/gfire-sigs/gvx/releases/download/${RUNGVX_VERSION}/SHA256SUMS" "$TMP/RUNGVX_SUMS"
-(cd "$TMP" && grep " ${A}\$" RUNGVX_SUMS | sha256sum -c -)
-tar -xzf "$TMP/$A" -C "$TMP"
-install -m 0755 "$TMP/rungvx-${RUNGVX_VERSION}-linux-${ARCH}/rungvx" "$PREFIX/rungvx"
-
+echo "Preparing rungvx $RUNGVX_VERSION"
+asset=rungvx-$RUNGVX_VERSION-linux-$ARCH
+fetch_binary "https://github.com/gfire-sigs/gvx/releases/download/$RUNGVX_VERSION" \
+  "$asset.tar.gz" "$asset/rungvx" "$TMP/rungvx"
 if [ -n "$BINARY" ]; then
-  echo "Installing gvx-actions-runner from $BINARY"
-  install -m 0755 "$BINARY" "$PREFIX/gvx-actions-runner"
+  [ -f "$BINARY" ] && [ -s "$BINARY" ] || { echo "Invalid binary: $BINARY" >&2; exit 1; }
 else
-  echo "Installing gvx-actions-runner $VERSION"
-  B="gvx-actions-runner-${VERSION}-linux-${ARCH}.tar.gz"
-  fetch "https://github.com/$REPO/releases/download/${VERSION}/${B}" "$TMP/$B"
-  fetch "https://github.com/$REPO/releases/download/${VERSION}/SHA256SUMS" "$TMP/SUMS"
-  (cd "$TMP" && grep " ${B}\$" SUMS | sha256sum -c -)
-  tar -xzf "$TMP/$B" -C "$TMP"
-  install -m 0755 "$TMP/gvx-actions-runner" "$PREFIX/gvx-actions-runner"
-  fetch "https://raw.githubusercontent.com/$REPO/${VERSION}/deploy/systemd/gvx-actions-runner@.service" "$TMP/unit"
-  fetch "https://raw.githubusercontent.com/$REPO/${VERSION}/deploy/systemd/example.env" "$TMP/example.env"
+  echo "Preparing gvx-actions-runner $VERSION"
+  BINARY=$TMP/gvx-actions-runner
+  fetch_binary "https://github.com/$REPO/releases/download/$VERSION" \
+    "gvx-actions-runner-$VERSION-linux-$ARCH.tar.gz" gvx-actions-runner "$BINARY"
 fi
 
-UNIT_SRC=$TMP/unit
-ENV_SRC=$TMP/example.env
 HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || HERE=
-if [ -n "$BINARY" ] && [ -f "$HERE/../deploy/systemd/gvx-actions-runner@.service" ]; then
+if [ "$REF" = main ] && [ -f "$HERE/../deploy/systemd/gvx-actions-runner@.service" ]; then
   UNIT_SRC=$HERE/../deploy/systemd/gvx-actions-runner@.service
   ENV_SRC=$HERE/../deploy/systemd/example.env
-elif [ -n "$BINARY" ]; then
-  fetch "https://raw.githubusercontent.com/$REPO/main/deploy/systemd/gvx-actions-runner@.service" "$UNIT_SRC"
-  fetch "https://raw.githubusercontent.com/$REPO/main/deploy/systemd/example.env" "$ENV_SRC"
+else
+  UNIT_SRC=$TMP/unit
+  ENV_SRC=$TMP/example.env
+  fetch "https://raw.githubusercontent.com/$REPO/$REF/deploy/systemd/gvx-actions-runner@.service" "$UNIT_SRC"
+  fetch "https://raw.githubusercontent.com/$REPO/$REF/deploy/systemd/example.env" "$ENV_SRC"
 fi
+grep -q '^\[Service\]' "$UNIT_SRC" && grep -q '^ExecStart=' "$UNIT_SRC" && [ -s "$ENV_SRC" ] ||
+  { echo "Invalid systemd configuration" >&2; exit 1; }
 
+mkdir -p "$PREFIX"
+BIN_STAGE=$(mktemp -d "$PREFIX/.gvx-install.XXXXXX")
+UNIT_STAGE=$(mktemp -d "${UNIT%/*}/.gvx-install.XXXXXX")
+stage 0755 "$TMP/rungvx" "$BIN_STAGE/rungvx" "$PREFIX/rungvx"
+stage 0755 "$BINARY" "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner"
+stage 0644 "$UNIT_SRC" "$UNIT_STAGE/unit" "$UNIT"
+"$BIN_STAGE/rungvx" version > "$TMP/version"
+head -1 "$TMP/version"
+"$BIN_STAGE/gvx-actions-runner" version
+
+systemctl list-units --plain --no-legend --no-pager --state=active 'gvx-actions-runner@*.service' > "$TMP/active"
 id gvx-runner >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /var/cache/gvx-actions-runner --shell /usr/sbin/nologin gvx-runner
 install -d -m 0755 /etc/gvx-actions-runner
-[ -f /etc/gvx-actions-runner/example.env ] || install -m 0600 "$ENV_SRC" /etc/gvx-actions-runner/example.env
-install -m 0644 "$UNIT_SRC" /etc/systemd/system/gvx-actions-runner@.service
+rollback=1
+instances stop
+mv -f "$BIN_STAGE/rungvx" "$PREFIX/rungvx"
+mv -f "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner"
+mv -f "$UNIT_STAGE/unit" "$UNIT"
+if [ ! -e "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
+  created_env=1
+  install -m 0600 "$ENV_SRC" "$ENV_FILE"
+fi
 systemctl daemon-reload
+starting=1
+instances start
+rollback=0
 
-"$PREFIX/rungvx" version | head -1
-"$PREFIX/gvx-actions-runner" version
 cat <<MSG
 
 Installed. Next steps:
