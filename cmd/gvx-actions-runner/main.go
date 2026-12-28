@@ -162,7 +162,11 @@ func prepareBackend(ctx context.Context, cfg *config.Config, logger *slog.Logger
 			return nil, err
 		}
 		return func(ctx context.Context, name, jit string) (scaler.Sandbox, error) {
-			return kc.Start(ctx, name, jit)
+			h, err := kc.Start(ctx, name, jit)
+			if h == nil {
+				return nil, err
+			}
+			return h, err
 		}, nil
 	default:
 		l := sandbox.NewLauncher(opts, logger.WithGroup("sandbox"))
@@ -180,7 +184,11 @@ func prepareBackend(ctx context.Context, cfg *config.Config, logger *slog.Logger
 			}
 		}
 		return func(ctx context.Context, name, jit string) (scaler.Sandbox, error) {
-			return l.Start(ctx, name, jit)
+			h, err := l.Start(ctx, name, jit)
+			if h == nil {
+				return nil, err
+			}
+			return h, err
 		}, nil
 	}
 }
