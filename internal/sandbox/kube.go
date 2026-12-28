@@ -158,7 +158,7 @@ func (l *KubeLauncher) Start(ctx context.Context, name, jitConfig string) (*kube
 		return l.rollback(ref, h, fmt.Errorf("create runner Pod: %w", err))
 	}
 
-	h := l.trackPod(l.ctx, podName, pod.Metadata.UID)
+	h := l.observe(l.ctx, &kubeHandle{name: podName, uid: pod.Metadata.UID, created: podCreationTime(pod.Metadata)})
 	if err := l.setSecretOwner(ctx, ref, pod.Metadata.UID); err != nil {
 		return l.rollback(ref, h, fmt.Errorf("set JIT Secret owner: %w", err))
 	}

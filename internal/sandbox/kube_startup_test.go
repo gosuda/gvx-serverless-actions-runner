@@ -721,3 +721,75 @@ func TestSecretRemovalFailureNeverReportsExit(t *testing.T) {
 		checkStartupDone(t, h, false)
 	})
 }
+
+// A slow or lost POST must not restart the clock when the response or the
+// first verifiable GET finally arrives.
+func TestPodStartupTimeOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		lost, noTimestamp, starts, conflict bool
+	}{
+		{name: "slow response"},
+		{name: "lost response", lost: true},
+		{name: "no timestamp", lost: true, noTimestamp: true},
+		{name: "started before deadline", lost: true, starts: true},
+		{name: "started during delete", lost: true, conflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				a := &startupAPI{t: t, phase: "Pending", runAtDelete: tc.conflict}
+				var pod podInfo
+				l := testKube(t, func(r *http.Request) *http.Response {
+					if !strings.Contains(r.URL.Path, "/pods") || r.Method == http.MethodDelete {
+						return a.respond(r)
+					}
+					if r.Method == http.MethodPost {
+						if json.NewDecoder(r.Body).Decode(&pod) != nil {
+							t.Error("invalid Pod")
+						}
+						pod.Metadata.UID = "p1"
+						pod.Metadata.ResourceVersion = "2"
+						if !tc.noTimestamp {
+							pod.Metadata.CreationTimestamp = start
+							time.Sleep(25 * time.Second)
+						}
+						if tc.lost {
+							return kubeReply(504, "")
+						}
+					} else if !tc.lost {
+						// Only the initial creation response provided a timestamp.
+						pod.Metadata.CreationTimestamp = time.Time{}
+					}
+					pod.Status.Phase = "Pending"
+					if tc.starts && time.Since(start) >= 5*time.Minute-time.Second || tc.conflict && a.podDeletes > 0 {
+						pod.Status.Phase = "Running"
+					}
+					body, _ := json.Marshal(pod)
+					return kubeReply(200, string(body))
+				})
+				h, err := l.Start(t.Context(), "runner", "")
+				if h == nil || (err != nil) != tc.lost {
+					t.Fatal("unexpected launch result")
+				}
+				// No Stop authorization arrives while deregistration is failing.
+				advanceStartup(5*time.Minute - time.Second - time.Since(start))
+				a.mu.Lock()
+				if a.podDeletes != 0 {
+					t.Error("premature timeout")
+				}
+				a.mu.Unlock()
+				advanceStartup(time.Second + pollInterval)
+				if !tc.starts && (a.podDeletes != 1 || a.timeoutVersion != "2") {
+					t.Errorf("missing conditional timeout at %s", time.Since(start))
+				}
+				advanceStartup(10 * time.Minute)
+				if tc.starts && a.podDeletes != 0 || tc.conflict && a.podDeletes != 1 {
+					t.Error("interrupted a running Pod")
+				}
+				l.Close()
+				checkStartupDone(t, h, false)
+			})
+		})
+	}
+}

@@ -118,6 +118,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 				return
 			}
 			h.uid = st.metadata.UID
+			startup.created = podCreationTime(st.metadata)
 		case st.metadata.UID != h.uid:
 			if h.err == nil {
 				h.err = errors.New("Pod was replaced")
@@ -349,10 +350,7 @@ func (l *KubeLauncher) recoverPods(ctx context.Context) ([]*kubeHandle, error) {
 		}
 		var created time.Time
 		if pod.Status.Phase == "Pending" && !legacy {
-			created = m.CreationTimestamp
-			if created.IsZero() {
-				created = time.Now()
-			}
+			created = podCreationTime(m)
 		}
 		h := l.observe(l.ctx, &kubeHandle{name: m.Name, uid: m.UID, readOnly: legacy, created: created})
 		handles = append(handles, h)

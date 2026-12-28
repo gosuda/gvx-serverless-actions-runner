@@ -6,6 +6,16 @@ import (
 	"time"
 )
 
+// Prefer server creation time over the response time, including when the
+// first evidence of creation comes from GET or a restart inventory.
+func podCreationTime(m objectMeta) time.Time {
+	now := time.Now()
+	if m.CreationTimestamp.IsZero() || m.CreationTimestamp.After(now) {
+		return now
+	}
+	return m.CreationTimestamp
+}
+
 // Only the first transition to Running matters. A delayed poll or an API error
 // at the deadline must never turn a running job into a startup failure.
 type podStartup struct {
