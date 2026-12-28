@@ -77,6 +77,8 @@ type Stats struct {
 	Desired, Idle, Busy, Draining int
 	Started, Failed, JobsStarted  uint64
 	JobsCompleted                 map[string]uint64
+	JobQueueWaitCount             uint64
+	JobQueueWaitSecondsSum        float64
 }
 
 // Scaler implements listener.Scaler.
@@ -91,8 +93,7 @@ type Scaler struct {
 	backoffUntil  time.Time
 	started       uint64
 	failed        uint64
-	jobsStarted   uint64
-	jobsCompleted map[string]uint64
+	jobStatistics jobMetrics
 	wg            sync.WaitGroup
 }
 
@@ -113,7 +114,7 @@ func New(ctx context.Context, cfg Config) *Scaler {
 		cfg:           cfg,
 		ctx:           ctx,
 		runners:       make(map[string]*runner),
-		jobsCompleted: make(map[string]uint64),
+		jobStatistics: newJobMetrics(),
 	}
 }
 
@@ -132,10 +133,11 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		for _, j := range msg.JobAvailableMessages {
 			ids = append(ids, j.RunnerRequestID)
 		}
-		if _, err := s.cfg.Jobs.AcquireJobs(ctx, ids); err != nil {
+		acquired, err := s.cfg.Jobs.AcquireJobs(ctx, ids)
+		if err != nil {
 			return fmt.Errorf("acquire jobs: %w", err)
 		}
-		s.cfg.Logger.Info("Acquired jobs", slog.Int("count", len(ids)))
+		s.cfg.Logger.Info("Acquired jobs", slog.Int("requested", len(ids)), slog.Int("acquired", len(acquired)))
 	}
 	for _, j := range msg.JobStartedMessages {
 		s.jobStarted(j)
@@ -155,7 +157,7 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 func (s *Scaler) jobStarted(j *scaleset.JobStarted) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.jobsStarted++
+	s.jobStatistics.recordStart(j, s.cfg.Now())
 	s.earlyExits = 0
 	s.backoffUntil = time.Time{}
 	r, ok := s.runners[j.RunnerName]
@@ -180,7 +182,7 @@ func (s *Scaler) jobCompleted(j *scaleset.JobCompleted) {
 	if result == "" {
 		result = "unknown"
 	}
-	s.jobsCompleted[result]++
+	s.jobStatistics.recordCompletion(j.RunnerRequestID, result, s.cfg.Now())
 	r, ok := s.runners[j.RunnerName]
 	if !ok {
 		return
@@ -344,13 +346,8 @@ func (s *Scaler) Shutdown(ctx context.Context) {
 func (s *Scaler) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Stats{
-		Desired: s.desired, Started: s.started, Failed: s.failed, JobsStarted: s.jobsStarted,
-		JobsCompleted: make(map[string]uint64, len(s.jobsCompleted)),
-	}
-	for k, v := range s.jobsCompleted {
-		st.JobsCompleted[k] = v
-	}
+	st := Stats{Desired: s.desired, Started: s.started, Failed: s.failed}
+	s.jobStatistics.snapshot(&st)
 	for _, r := range s.runners {
 		switch r.phase {
 		case phaseIdle:
