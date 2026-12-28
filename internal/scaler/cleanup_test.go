@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -229,7 +230,7 @@ func TestRetirementBackoffAndMissingRunner(t *testing.T) {
 			if len(calls) < 3 {
 				return errors.New("503 Service Unavailable")
 			}
-			return scaleset.NotFoundError
+			return scaleset.RunnerNotFoundError
 		}}
 		h.scale(t, stats(0))
 		time.Sleep(time.Minute)
@@ -296,5 +297,40 @@ func TestShutdownTakesOverRetirement(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type missingRegistrationEndpoint struct {
+	posts, deletes atomic.Int32
+}
+
+func (c *missingRegistrationEndpoint) Do(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/registration-token") {
+		c.posts.Add(1)
+	}
+	if r.Method == http.MethodDelete {
+		c.deletes.Add(1)
+	}
+	return &http.Response{Request: r, StatusCode: http.StatusNotFound, Status: "404 Not Found", Body: http.NoBody}, nil
+}
+
+func TestRegistrationToken404CannotAuthorizeStoppingBusyRunner(t *testing.T) {
+	httpClient := &missingRegistrationEndpoint{}
+	client, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
+		GitHubConfigURL: "https://github.com/o/r", PersonalAccessToken: "test",
+	}, scaleset.WithHTTPClient(httpClient))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0, 1)
+	h.s.cfg.API = &cleanupAPI{h.api, client.RemoveRunner}
+	h.scale(t, stats(1))
+	name, sb := h.live(t)
+	msg := stats(1)
+	msg.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: name}}
+	h.scale(t, msg)
+	h.s.Shutdown(t.Context())
+	if httpClient.posts.Load() != 1 || httpClient.deletes.Load() != 0 || sb.stopped.Load() {
+		t.Fatalf("token requests=%d runner deletes=%d stopped=%t", httpClient.posts.Load(), httpClient.deletes.Load(), sb.stopped.Load())
 	}
 }

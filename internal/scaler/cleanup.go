@@ -50,8 +50,8 @@ func (s *Scaler) deregister(ctx context.Context, r *runner) error {
 		return err
 	}
 	err := s.cfg.API.RemoveRunner(ctx, r.id)
-	missing := errors.Is(err, scaleset.RunnerNotFoundError) || errors.Is(err, scaleset.NotFoundError)
-	if err != nil && (!missing || errors.Is(err, scaleset.JobStillRunningError)) {
+	// A generic 404 may come from token refresh, before any runner DELETE.
+	if err != nil && !errors.Is(err, scaleset.RunnerNotFoundError) {
 		s.cfg.Logger.Warn("Deregister runner failed", slog.String("runner", r.name), slog.Int64("runnerId", r.id), slog.Any("error", err))
 		return err
 	}
