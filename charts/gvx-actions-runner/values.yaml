@@ -47,6 +47,8 @@ runner:
 
 # Runner Pods (backend: kubernetes).
 runnerPod:
+  # Initial limit from Pod creation to Running. Tune for cold and warm image pulls.
+  startupTimeout: 5m
   # Requests stay small so a runner Pod reserves little of a node; limits cap it.
   # Keep requests set: with limits alone, Kubernetes copies the limits into requests.
   # The memory limit leaves headroom above runner.memory for the gvx kernel.

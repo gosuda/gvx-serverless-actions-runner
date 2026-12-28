@@ -167,7 +167,7 @@ helm install gvx oci://ghcr.io/gosuda/charts/gvx-actions-runner -n gvx-runner \
   --set auth.existingSecret=gvx-auth
 ```
 
-The default `backend: kubernetes` creates one Pod and one JIT Secret per job. The Pod owns the Secret, so Kubernetes deletes both together. Runner Pods mount no service account token, run as UID 65532, drop every capability, and use `RuntimeDefault` seccomp with `appArmorProfile: Unconfined` (see [Container](#container) for why). The controller needs a namespaced Role for `pods` and `secrets` only.
+The default `backend: kubernetes` creates one Pod and one JIT Secret per job. The controller sets the Pod as the Secret’s owner so Kubernetes can garbage-collect the Secret when the Pod is deleted. Runner Pods mount no service account token, run as UID 65532, drop every capability, and use `RuntimeDefault` seccomp with `appArmorProfile: Unconfined` (see [Container](#container) for why). The controller needs a namespaced Role for `pods` and `secrets` only.
 
 | Value | Default | Meaning |
 | :--- | :--- | :--- |
@@ -178,12 +178,21 @@ The default `backend: kubernetes` creates one Pod and one JIT Secret per job. Th
 | `backend` | `kubernetes` | `kubernetes` (Pod per job) or `local` (sandboxes inside the controller Pod) |
 | `runner.memory` / `runner.cpus` | `4g` / `2` | Limits inside each sandbox |
 | `runner.workDiskSize` | `20g` | Disk-backed ephemeral `_work` volume; empty keeps `_work` in memory |
+| `runnerPod.startupTimeout` | `5m` | Initial limit for a Pod to reach `Running`, including scheduling and image pulls |
 | `runnerPod.resources` | requests 100m CPU and 256 MiB; limits 2 CPU and 5 GiB | Small requests keep node reservations low; limits cap each runner Pod |
 | `runnerPod.cacheHostPath` | `/var/cache/gvx-actions-runner-pods` | Node directory that keeps the layer cache warm; empty uses an `emptyDir` |
 | `runnerPod.nodeSelector` / `tolerations` | | Placement of runner Pods |
 | `metrics.service.enabled` / `metrics.serviceMonitor.enabled` | `false` | Expose `/metrics` |
 
 See [`values.yaml`](charts/gvx-actions-runner/values.yaml) for every value.
+
+#### Runner Pod startup
+
+The controller logs waiting reasons and the time from Pod creation to the first observation of `Running`. This ends the startup check for that Pod. If a Pod is still `Pending` at the limit, the next successful poll starts cleanup. A change to the Pod between that poll and deletion forces a fresh status check.
+
+Five minutes is a starting point. Compare startup times with cold and warm caches on your cluster before choosing an operating limit. The [verified](#verified) cold start of about 160 seconds measures the full interval from job queueing to execution.
+
+If the controller cannot link a JIT Secret to its Pod after retries, it tracks both objects until cleanup is confirmed. It uses UID checks and the existing Secret permissions. After a lost create response, a dry-run patch checks the attempt ID and requests only metadata. An unresolved identity can keep a slot occupied.
 
 #### Shutdown and restart
 
@@ -206,6 +215,7 @@ Every flag has an environment variable: upper-case the flag name, replace `-` wi
 | `--min-runners` / `--max-runners` | `0` / `4` | Warm pool and concurrency cap |
 | `--idle-grace` | `2m` | Age before a surplus idle runner may be removed |
 | `--backend` | `local` | `local` or `kubernetes` |
+| `--kube-startup-timeout` | `5m` | Positive duration for a runner Pod to reach `Running` |
 | `--runner-image` | `ghcr.io/actions/actions-runner:latest` | Image with the runner in `/home/runner` |
 | `--runner-memory` / `--runner-cpus` / `--pids-limit` | `4g` / `2` / `0` | Sandbox limits |
 | `--work-disk-size` | `20g` | Ephemeral ext4 volume for `_work` |

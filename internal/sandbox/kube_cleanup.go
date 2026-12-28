@@ -32,6 +32,8 @@ func confirmedMissing(uid string, missingSince *time.Time) bool {
 }
 
 type objectMeta struct {
+	ResourceVersion   string            `json:"resourceVersion"`
+	CreationTimestamp time.Time         `json:"creationTimestamp,omitzero"`
 	Name              string            `json:"name"`
 	UID               string            `json:"uid"`
 	Namespace         string            `json:"namespace"`
@@ -49,6 +51,7 @@ type podInfo struct {
 
 type kubeHandle struct {
 	name, uid  string
+	created    time.Time
 	attempt    string // only needed when the create response was lost
 	readOnly   bool
 	done, stop chan struct{}
@@ -63,7 +66,7 @@ func (h *kubeHandle) Err() error            { return h.err }
 func (h *kubeHandle) Stop() { h.once.Do(func() { close(h.stop) }) }
 
 func (l *KubeLauncher) trackPod(ctx context.Context, name, uid string) *kubeHandle {
-	return l.observe(ctx, &kubeHandle{name: name, uid: uid})
+	return l.observe(ctx, &kubeHandle{name: name, uid: uid, created: time.Now()})
 }
 
 func (l *KubeLauncher) observe(ctx context.Context, h *kubeHandle) *kubeHandle {
@@ -76,6 +79,7 @@ func (l *KubeLauncher) observe(ctx context.Context, h *kubeHandle) *kubeHandle {
 // watch never treats canceling a watch or accepting a DELETE as proof of exit.
 func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 	stop := h.stop
+	startup := podStartup{created: h.created}
 	var requested, deleting bool
 	var missingSince time.Time
 	log := l.logger.With(slog.String("pod", h.name))
@@ -114,13 +118,15 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 			}
 			h.uid = st.metadata.UID
 		case st.metadata.UID != h.uid:
-			h.err = errors.New("Pod was replaced")
+			if h.err == nil {
+				h.err = errors.New("Pod was replaced")
+			}
 			close(h.done)
 			return
 		}
 		deleting = deleting || st.metadata.DeletionTimestamp != nil
 		if st.phase == "Succeeded" || st.phase == "Failed" {
-			if st.phase == "Failed" && !h.readOnly {
+			if st.phase == "Failed" && !h.readOnly && h.err == nil {
 				h.err = fmt.Errorf("pod failed: %s: %s", st.reason, l.api.podLogTail(ctx, l.kopts.Namespace, h.name))
 			}
 			close(h.done)
@@ -129,18 +135,34 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 			}
 			return
 		}
-		if !requested || deleting || h.readOnly {
+		if deleting || h.readOnly {
 			continue
 		}
-		gone, err := l.api.deletePod(ctx, l.kopts.Namespace, h.name, h.uid, int64(l.opts.StopTimeout/time.Second))
+		version := ""
+		if !requested {
+			if !startup.expired(log, l.kopts.StartupTimeout, st) {
+				continue
+			}
+			// A kubelet can publish Running after the GET. Never retry this
+			// conditional stop as an unconditional Stop on a stale observation.
+			version = st.metadata.ResourceVersion
+			if version == "" {
+				log.Warn("Cannot verify pending Pod resourceVersion")
+				continue
+			}
+		}
+		gone, err := l.api.deletePod(ctx, l.kopts.Namespace, h.name, h.uid, version, int64(l.opts.StopTimeout/time.Second))
+		if err != nil {
+			log.Warn("Delete runner Pod failed", slog.Any("error", err))
+			requested = requested && retryable(err)
+			continue
+		}
+		if version != "" {
+			h.err = startup.timeoutError(log)
+		}
 		if gone {
 			close(h.done)
 			return
-		}
-		if err != nil {
-			log.Warn("Delete runner Pod failed", slog.Any("error", err))
-			requested = retryable(err)
-			continue
 		}
 		deleting = true
 	}
@@ -148,7 +170,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 
 func (l *KubeLauncher) deleteFinished(ctx context.Context, name, uid string) {
 	for {
-		_, err := l.api.deletePod(ctx, l.kopts.Namespace, name, uid, 0)
+		_, err := l.api.deletePod(ctx, l.kopts.Namespace, name, uid, "", 0)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
@@ -164,39 +186,52 @@ func (l *KubeLauncher) deleteFinished(ctx context.Context, name, uid string) {
 	}
 }
 
-func deleteOptions(uid string) map[string]any {
-	return map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background", "preconditions": map[string]string{"uid": uid}}
+func deleteOptions(uid, version string) map[string]any {
+	preconditions := map[string]string{"uid": uid}
+	if version != "" {
+		preconditions["resourceVersion"] = version
+	}
+	return map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background", "preconditions": preconditions}
 }
 
 // deletePod retries transient errors within one poll cycle. Only a 404 means
 // the Pod is already gone. A successful DELETE can leave the Pod terminating.
-func (k *kubeAPI) deletePod(ctx context.Context, ns, name, uid string, grace int64) (gone bool, err error) {
+func (k *kubeAPI) deletePod(ctx context.Context, ns, name, uid, version string, grace int64) (gone bool, err error) {
 	if uid == "" {
 		return false, errors.New("cannot delete a Pod without its UID")
 	}
 	path := "/api/v1/namespaces/" + ns + "/pods/" + name
-	options := deleteOptions(uid)
+	options := deleteOptions(uid, version)
 	options["gracePeriodSeconds"] = grace
+	err = retryKube(ctx, func() error {
+		_, err := k.do(ctx, http.MethodDelete, path, options)
+		return err
+	})
+	if errors.Is(err, errNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
+func retryKube(ctx context.Context, request func() error) error {
+	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt != 0 {
 			select {
 			case <-ctx.Done():
-				return false, ctx.Err()
+				return ctx.Err()
 			case <-time.After(time.Second << (attempt - 1)):
 			}
 		}
 		if ctx.Err() != nil {
-			return false, ctx.Err()
+			return ctx.Err()
 		}
-		_, err = k.do(ctx, http.MethodDelete, path, options)
-		if errors.Is(err, errNotFound) {
-			return true, nil
-		}
+		err = request()
 		if err == nil || !retryable(err) {
 			break
 		}
 	}
-	return false, err
+	return err
 }
 
 func retryable(err error) bool {
@@ -305,7 +340,14 @@ func (l *KubeLauncher) recoverPods(ctx context.Context) ([]*kubeHandle, error) {
 			}
 			continue
 		}
-		h := l.observe(l.ctx, &kubeHandle{name: m.Name, uid: m.UID, readOnly: legacy})
+		var created time.Time
+		if pod.Status.Phase == "Pending" && !legacy {
+			created = m.CreationTimestamp
+			if created.IsZero() {
+				created = time.Now()
+			}
+		}
+		h := l.observe(l.ctx, &kubeHandle{name: m.Name, uid: m.UID, readOnly: legacy, created: created})
 		handles = append(handles, h)
 	}
 	return handles, nil

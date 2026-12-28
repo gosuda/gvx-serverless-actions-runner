@@ -106,6 +106,8 @@ spec:
             {{- if not $local }}
             - name: GVX_RUNNER_PRE_PULL
               value: "false"
+            - name: GVX_RUNNER_KUBE_STARTUP_TIMEOUT
+              value: {{ .Values.runnerPod.startupTimeout | quote }}
             - name: GVX_RUNNER_KUBE_IMAGE
               value: {{ include "gvxr.image" . | quote }}
             - name: GVX_RUNNER_KUBE_IMAGE_PULL_POLICY
