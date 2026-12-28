@@ -66,7 +66,12 @@ def verify_release(version, fetch):
         for path, regular in members(data, windows):
             if path.startswith("/") or ".." in path.split("/") or "\\" in path or ":" in path:
                 raise ValueError(f"Unsafe archive path in {asset}")
-            if path == expected or (not windows and path == "./" + expected):
+            if windows:
+                # Expand-Binary compares ZIP paths case-insensitively. Count all
+                # such entries, while requiring the canonical release spelling.
+                if path.casefold() == expected.casefold():
+                    matches.append(path == expected and regular)
+            elif path in (expected, "./" + expected):
                 matches.append(regular)
         if matches != [True]:
             raise ValueError(f"Expected exactly one nonempty file at archive path {expected}")

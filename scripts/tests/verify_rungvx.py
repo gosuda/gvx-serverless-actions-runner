@@ -78,15 +78,25 @@ class ReleaseTest(unittest.TestCase):
                 self.sums = self.checksums()
 
     def test_windows_requires_the_exact_installer_path(self):
-        root = f"rungvx-{VERSION}-windows-amd64"
-        url = BASE + root + ".zip"
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as z:
-            z.writestr(f"./{root}/rungvx.exe", b"wrong zip layout")
-        self.files[url] = buffer.getvalue()
-        self.sums = self.checksums()
-        with self.assertRaisesRegex(ValueError, "archive path"):
-            verify_release(VERSION, self.fetch)
+        originals = self.files.copy()
+        for arch in ("amd64", "arm64"):
+            root = f"rungvx-{VERSION}-windows-{arch}"
+            member = f"{root}/rungvx.exe"
+            for paths in (
+                ("./" + member,),
+                (member.upper(),),
+                (member, member.upper()),
+                (member.upper().replace("/", "\\"), member),
+            ):
+                with self.subTest(arch=arch, paths=paths):
+                    buffer = io.BytesIO()
+                    with zipfile.ZipFile(buffer, "w") as z:
+                        for path in paths:
+                            z.writestr(path, b"windows fixture")
+                    self.files = {**originals, BASE + root + ".zip": buffer.getvalue()}
+                    self.sums = self.checksums()
+                    with self.assertRaisesRegex(ValueError, f"archive path {root}/"):
+                        verify_release(VERSION, self.fetch)
 
     def test_unexpected_redirect_is_blocked(self):
         for url in ("http://github.com/file", "https://example.org/file"):
