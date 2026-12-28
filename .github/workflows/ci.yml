@@ -57,6 +57,9 @@ jobs:
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD\scripts\install-windows.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors; exit 1 }
+      - name: Test Windows installer rollback
+        shell: powershell
+        run: .\scripts\tests\install-windows.ps1
 
   helm:
     runs-on: depot-ubuntu-24.04
@@ -81,7 +84,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - run: shellcheck scripts/*.sh
+      - run: python3 -m unittest scripts.tests.install scripts.tests.verify_rungvx
+      - name: Verify all five rungvx archives when the pin changes
+        if: github.event_name == 'pull_request'
+        # Use the base actually merged into the PR checkout. The event's
+        # base SHA may predate a main update and be outside this shallow fetch.
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- RUNGVX_VERSION)
+          if [ -n "$changed" ]; then
+            python3 scripts/verify_rungvx.py
+          fi
       - name: Validate the launchd plist
         run: python3 -c "import plistlib,sys; plistlib.load(open(sys.argv[1],'rb'))" deploy/launchd/dev.gosuda.gvx-actions-runner.plist
       - run: systemd-analyze verify --man=no deploy/systemd/gvx-actions-runner@.service 2>&1 | grep -v "Failed to load environment files" || true
