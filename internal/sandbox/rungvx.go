@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -58,11 +59,12 @@ func NewLauncher(opts Options, logger *slog.Logger) *Launcher {
 
 // Handle is a running sandbox.
 type Handle struct {
-	Name   string
-	cmd    *exec.Cmd
-	done   chan struct{}
-	err    error
-	stopTO time.Duration
+	Name     string
+	cmd      *exec.Cmd
+	done     chan struct{}
+	err      error
+	stopTO   time.Duration
+	stopOnce sync.Once
 }
 
 // Done is closed when the sandbox process exits.
@@ -73,6 +75,10 @@ func (h *Handle) Err() error { return h.err }
 
 // Stop sends SIGTERM to the sandbox process group, then SIGKILL after the stop timeout.
 func (h *Handle) Stop() {
+	h.stopOnce.Do(h.stop)
+}
+
+func (h *Handle) stop() {
 	select {
 	case <-h.done:
 		return
@@ -204,6 +210,9 @@ func (l *Launcher) Start(ctx context.Context, name, jitConfig string) (*Handle, 
 	cmd.Stdin = nil
 	cmd.SysProcAttr = sysProcAttr()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("stdout pipe: %w", err)

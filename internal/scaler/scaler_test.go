@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -13,14 +15,14 @@ import (
 type fakeSandbox struct {
 	done    chan struct{}
 	once    sync.Once
-	stopped bool
+	stopped atomic.Bool
 }
 
 func newFakeSandbox() *fakeSandbox { return &fakeSandbox{done: make(chan struct{})} }
 
 func (f *fakeSandbox) Done() <-chan struct{} { return f.done }
 func (f *fakeSandbox) Err() error            { return nil }
-func (f *fakeSandbox) Stop()                 { f.stopped = true; f.exit() }
+func (f *fakeSandbox) Stop()                 { f.stopped.Store(true); f.exit() }
 func (f *fakeSandbox) exit()                 { f.once.Do(func() { close(f.done) }) }
 
 type fakeAPI struct {
@@ -79,6 +81,18 @@ func newHarness(t *testing.T, minR, maxR int) *harness {
 			}
 			sb := newFakeSandbox()
 			h.mu.Lock()
+			// Count the new start and every prior sandbox still waiting for Done.
+			occupied := 1
+			for _, previous := range h.started {
+				select {
+				case <-previous.Done():
+				default:
+					occupied++
+				}
+			}
+			if occupied > maxR {
+				t.Errorf("starting sandbox with %d occupied slots, limit %d", occupied, maxR)
+			}
 			h.started[name] = sb
 			h.mu.Unlock()
 			return sb, nil
@@ -211,56 +225,45 @@ func TestIdleRunnerHoldingAJobIsKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, sb := range h.started {
-		if sb.stopped {
+		if sb.stopped.Load() {
 			t.Fatal("stopped a runner that GitHub refused to remove")
 		}
 	}
 }
 
 func TestExitedRunnerIsReplacedWhileDemandRemains(t *testing.T) {
-	h := newHarness(t, 0, 4)
-	if err := h.s.Scale(context.Background(), stats(1)); err != nil {
-		t.Fatal(err)
-	}
-	for _, sb := range h.started {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, 0, 4)
+		h.scale(t, stats(1))
+		_, sb := h.live(t)
 		sb.exit()
-	}
-	waitFor(t, func() bool { return h.active() == 0 })
-	if err := h.s.Scale(context.Background(), nil); err != nil {
-		t.Fatal(err)
-	}
-	if len(h.started) != 2 || h.active() != 1 {
-		t.Fatalf("started %d, active %d; want a replacement", len(h.started), h.active())
-	}
+		synctest.Wait()
+		if st := h.s.Stats(); st.Started != 2 || st.Idle != 1 {
+			t.Fatalf("expected one replacement without another poll, got %+v", st)
+		}
+	})
 }
 
 func TestEarlyExitsBackOff(t *testing.T) {
-	h := newHarness(t, 0, 1)
-	for range 3 {
-		if err := h.s.Scale(context.Background(), stats(1)); err != nil {
-			t.Fatal(err)
-		}
-		h.mu.Lock()
-		for _, sb := range h.started {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, 0, 1)
+		h.s.cfg.Now = time.Now
+		h.scale(t, stats(1))
+		for range 3 {
+			_, sb := h.live(t)
 			sb.exit()
+			synctest.Wait()
 		}
-		h.mu.Unlock()
-		waitFor(t, func() bool { return h.active() == 0 })
-	}
-	before := len(h.started)
-	if err := h.s.Scale(context.Background(), stats(1)); err != nil {
-		t.Fatal(err)
-	}
-	if len(h.started) != before {
-		t.Fatalf("started a runner during backoff")
-	}
-	h.now = h.now.Add(10 * time.Minute)
-	if err := h.s.Scale(context.Background(), stats(1)); err != nil {
-		t.Fatal(err)
-	}
-	if len(h.started) != before+1 {
-		t.Fatalf("did not start after backoff")
-	}
+		synctest.Sleep(5*time.Second - time.Nanosecond)
+		h.scale(t, nil)
+		if st := h.s.Stats(); st.Started != 3 || st.Idle != 0 {
+			t.Fatalf("during backoff: %+v", st)
+		}
+		synctest.Sleep(time.Nanosecond)
+		if st := h.s.Stats(); st.Started != 4 || st.Idle != 1 {
+			t.Fatalf("at backoff expiry: %+v", st)
+		}
+	})
 }
 
 func TestStartFailureDoesNotStopTheListener(t *testing.T) {

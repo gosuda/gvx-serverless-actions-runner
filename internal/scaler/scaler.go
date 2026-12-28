@@ -18,14 +18,17 @@ import (
 	"github.com/actions/scaleset/listener"
 )
 
-// Sandbox is one running runner sandbox.
+// Sandbox tracks a runner until its resources are gone. Stop requests cleanup
+// and may be called concurrently. Only closing Done releases the slot.
 type Sandbox interface {
 	Done() <-chan struct{}
 	Err() error
 	Stop()
 }
 
-// StartFunc launches a sandbox that runs the runner with the given JIT configuration.
+// StartFunc launches a sandbox with the given JIT configuration. Return nil
+// only if no sandbox was created. A partial or uncertain creation must return
+// a handle alongside the error so the scaler can stop it and await Done.
 type StartFunc func(ctx context.Context, name, jitConfig string) (Sandbox, error)
 
 // RunnerAPI is the subset of *scaleset.Client the scaler needs.
@@ -59,7 +62,8 @@ type Config struct {
 type phase int
 
 const (
-	phaseIdle phase = iota
+	phaseStarting phase = iota
+	phaseIdle
 	phaseBusy
 	phaseDraining
 )
@@ -81,12 +85,17 @@ type Stats struct {
 
 // Scaler implements listener.Scaler.
 type Scaler struct {
-	cfg Config
-	ctx context.Context
+	cfg    Config
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	mu            sync.Mutex
 	runners       map[string]*runner
 	desired       int
+	demandVersion uint64
+	reconciling   chan struct{}
+	pending       bool
+	retryCancel   context.CancelFunc
 	earlyExits    int
 	backoffUntil  time.Time
 	started       uint64
@@ -109,7 +118,9 @@ func New(ctx context.Context, cfg Config) *Scaler {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &Scaler{
+		cancel:        cancel,
 		cfg:           cfg,
 		ctx:           ctx,
 		runners:       make(map[string]*runner),
@@ -124,9 +135,32 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		s.reconcile(ctx)
 		return nil
 	}
+	// Returning nil acknowledges the message even if cancellation prevented
+	// us from acquiring any of its jobs.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 
-	// Acquire first so GitHub assigns the jobs to this scale set quickly. A failure makes
-	// the listener redeliver the message; acquiring twice is a no-op.
+	// Exits and retry timers can run while AcquireJobs is waiting. Apply
+	// decreases immediately, but only grow after a successful acquisition.
+	var target int
+	var pendingVersion uint64
+	if msg.Statistics != nil {
+		target = min(s.cfg.MaxRunners, s.cfg.MinRunners+msg.Statistics.TotalAssignedJobs)
+		s.mu.Lock()
+		s.demandVersion++
+		if len(msg.JobAvailableMessages) == 0 || target <= s.desired {
+			s.desired = target
+		} else {
+			pendingVersion = s.demandVersion
+		}
+		s.mu.Unlock()
+	}
+
+	// A failure makes the listener redeliver the message. Acquiring twice is a no-op.
 	if len(msg.JobAvailableMessages) > 0 {
 		ids := make([]int64, 0, len(msg.JobAvailableMessages))
 		for _, j := range msg.JobAvailableMessages {
@@ -137,16 +171,25 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		}
 		s.cfg.Logger.Info("Acquired jobs", slog.Int("count", len(ids)))
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if pendingVersion != 0 {
+		s.mu.Lock()
+		// A newer statistics message supersedes an in-flight increase.
+		if pendingVersion == s.demandVersion {
+			s.desired = target
+		}
+		s.mu.Unlock()
+	}
 	for _, j := range msg.JobStartedMessages {
 		s.jobStarted(j)
 	}
 	for _, j := range msg.JobCompletedMessages {
 		s.jobCompleted(j)
-	}
-	if msg.Statistics != nil {
-		s.mu.Lock()
-		s.desired = min(s.cfg.MaxRunners, s.cfg.MinRunners+msg.Statistics.TotalAssignedJobs)
-		s.mu.Unlock()
 	}
 	s.reconcile(ctx)
 	return nil
@@ -158,12 +201,16 @@ func (s *Scaler) jobStarted(j *scaleset.JobStarted) {
 	s.jobsStarted++
 	s.earlyExits = 0
 	s.backoffUntil = time.Time{}
+	if s.retryCancel != nil {
+		s.retryCancel()
+		s.retryCancel = nil
+	}
 	r, ok := s.runners[j.RunnerName]
 	if !ok {
 		s.cfg.Logger.Info("Job started on an untracked runner", slog.String("runner", j.RunnerName))
 		return
 	}
-	if r.phase == phaseIdle {
+	if r.phase == phaseIdle || r.phase == phaseStarting {
 		r.phase = phaseBusy
 	}
 	s.cfg.Logger.Info("Job started",
@@ -191,9 +238,16 @@ func (s *Scaler) jobCompleted(j *scaleset.JobCompleted) {
 	}
 	// The ephemeral runner exits by itself after reporting; stop it if it lingers.
 	r.phase = phaseDraining
+	if r.sandbox != nil && s.ctx.Err() == nil {
+		s.drain(r)
+	}
+}
+
+func (s *Scaler) drain(r *runner) {
 	sb := r.sandbox
 	s.wg.Go(func() {
 		select {
+		case <-s.ctx.Done():
 		case <-sb.Done():
 		case <-time.After(s.cfg.DrainTimeout):
 			s.cfg.Logger.Warn("Runner did not exit after its job, stopping it", slog.String("runner", r.name))
@@ -202,92 +256,208 @@ func (s *Scaler) jobCompleted(j *scaleset.JobCompleted) {
 	})
 }
 
-// reconcile moves the number of idle and busy runners toward the desired count.
+// Only one caller launches or removes runners. Other events update the
+// desired state without waiting for I/O and request another pass.
 func (s *Scaler) reconcile(ctx context.Context) {
 	s.mu.Lock()
+	if ctx.Err() != nil || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.reconciling != nil {
+		s.pending = true
+		s.mu.Unlock()
+		return
+	}
+	s.reconciling = make(chan struct{})
+	for {
+		s.pending = false
+		s.mu.Unlock()
+		s.adjust(ctx)
+		s.mu.Lock()
+		if !s.pending || s.ctx.Err() != nil {
+			close(s.reconciling)
+			s.reconciling = nil
+			s.mu.Unlock()
+			return
+		}
+		ctx = s.ctx
+	}
+}
+
+// Starting, idle and busy runners satisfy demand. Draining runners still
+// occupy slots, so enforce MaxRunners against len(s.runners).
+func (s *Scaler) activeLocked() int {
 	active := 0
-	var idle []*runner
 	for _, r := range s.runners {
-		switch r.phase {
-		case phaseIdle:
-			active++
-			idle = append(idle, r)
-		case phaseBusy:
+		if r.phase != phaseDraining {
 			active++
 		}
 	}
-	desired := s.desired
-	now := s.cfg.Now()
-	backoffUntil := s.backoffUntil
-	s.mu.Unlock()
+	return active
+}
 
-	switch {
-	case desired > active:
-		if now.Before(backoffUntil) {
-			s.cfg.Logger.Warn("Runner start is in backoff after early exits", slog.Time("until", backoffUntil))
+func (s *Scaler) adjust(ctx context.Context) {
+	for {
+		s.mu.Lock()
+		if s.ctx.Err() != nil || ctx.Err() != nil {
+			s.mu.Unlock()
 			return
 		}
-		s.cfg.Logger.Info("Scaling up", slog.Int("active", active), slog.Int("desired", desired))
-		for range desired - active {
-			if err := s.startRunner(ctx); err != nil {
-				s.cfg.Logger.Error("Start runner failed", slog.Any("error", err))
-				s.mu.Lock()
-				s.failed++
-				s.mu.Unlock()
-				return
-			}
-		}
-	case desired < active:
-		surplus := active - desired
-		for _, r := range idle {
-			if surplus == 0 {
-				break
-			}
-			if now.Sub(r.created) < s.cfg.IdleGrace {
-				continue
-			}
-			// Deregister first: GitHub refuses to remove a runner that holds a job,
-			// which protects a runner whose JobStarted message has not arrived yet.
-			if err := s.cfg.API.RemoveRunner(ctx, r.id); err != nil {
-				s.cfg.Logger.Info("Keeping idle runner that GitHub refused to remove", slog.String("runner", r.name), slog.Any("error", err))
-				continue
-			}
-			s.mu.Lock()
-			r.phase = phaseDraining
+		active := s.activeLocked()
+		if active >= s.desired {
+			surplus := active - s.desired
 			s.mu.Unlock()
-			s.cfg.Logger.Info("Scaling down idle runner", slog.String("runner", r.name))
-			sb := r.sandbox
-			s.wg.Go(sb.Stop)
-			surplus--
+			if surplus > 0 {
+				s.removeIdle(ctx)
+			}
+			return
+		}
+		if len(s.runners) >= s.cfg.MaxRunners || s.cfg.Now().Before(s.backoffUntil) {
+			s.mu.Unlock()
+			return
+		}
+		r := &runner{name: s.runnerName(), phase: phaseStarting}
+		for s.runners[r.name] != nil {
+			r.name = s.runnerName()
+		}
+		s.runners[r.name] = r
+		s.mu.Unlock()
+
+		if !s.startRunner(ctx, r) {
+			return
 		}
 	}
 }
 
-func (s *Scaler) startRunner(ctx context.Context) error {
-	name := s.runnerName()
-	jit, err := s.cfg.API.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.cfg.ScaleSetID)
-	if err != nil {
-		return fmt.Errorf("generate JIT config for %s: %w", name, err)
-	}
-	var id int64
-	if jit.Runner != nil {
-		id = int64(jit.Runner.ID)
-	}
-	sb, err := s.cfg.Start(s.ctx, name, jit.EncodedJITConfig)
-	if err != nil {
-		if id != 0 {
-			_ = s.cfg.API.RemoveRunner(context.WithoutCancel(ctx), id)
-		}
-		return fmt.Errorf("start sandbox %s: %w", name, err)
-	}
-	r := &runner{name: name, id: id, sandbox: sb, created: s.cfg.Now()}
+func (s *Scaler) removeIdle(ctx context.Context) {
 	s.mu.Lock()
-	s.runners[name] = r
-	s.started++
+	now := s.cfg.Now()
+	var idle []*runner
+	for _, r := range s.runners {
+		if r.phase == phaseIdle && now.Sub(r.created) >= s.cfg.IdleGrace {
+			idle = append(idle, r)
+		}
+	}
 	s.mu.Unlock()
-	s.cfg.Logger.Info("Runner sandbox started", slog.String("runner", name), slog.Int64("runnerId", id))
-	s.wg.Go(func() { s.watch(r) })
-	return nil
+	for _, r := range idle {
+		s.mu.Lock()
+		needed := s.activeLocked() > s.desired && s.runners[r.name] == r && r.phase == phaseIdle
+		s.mu.Unlock()
+		if !needed || ctx.Err() != nil || s.ctx.Err() != nil {
+			return
+		}
+		// GitHub refuses to remove a runner that holds a job, which protects
+		// a runner whose JobStarted message has not arrived yet.
+		if err := s.cfg.API.RemoveRunner(ctx, r.id); err != nil {
+			s.cfg.Logger.Info("Keeping idle runner that GitHub refused to remove", slog.String("runner", r.name), slog.Any("error", err))
+			continue
+		}
+		s.mu.Lock()
+		r.phase = phaseDraining
+		s.mu.Unlock()
+		s.cfg.Logger.Info("Scaling down idle runner", slog.String("runner", r.name))
+		s.wg.Go(r.sandbox.Stop)
+	}
+}
+
+// The JIT request may outlive the demand that reserved this slot. Check
+// again before launching. A nil handle and nil error mean we no longer need it.
+func (s *Scaler) launch(ctx context.Context, r *runner) (Sandbox, error) {
+	req, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.ctx, cancel)
+	jit, err := s.cfg.API.GenerateJitRunnerConfig(req, &scaleset.RunnerScaleSetJitRunnerSetting{Name: r.name}, s.cfg.ScaleSetID)
+	stop()
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil || s.ctx.Err() != nil {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("generate JIT config: %w", err)
+	}
+	s.mu.Lock()
+	if jit.Runner != nil {
+		r.id = int64(jit.Runner.ID)
+	}
+	needed := r.phase == phaseStarting && s.activeLocked() <= s.desired && !s.cfg.Now().Before(s.backoffUntil)
+	s.mu.Unlock()
+	if !needed || ctx.Err() != nil || s.ctx.Err() != nil {
+		return nil, nil
+	}
+	sb, err := s.cfg.Start(s.ctx, r.name, jit.EncodedJITConfig)
+	if sb == nil && err == nil {
+		return nil, fmt.Errorf("missing sandbox handle")
+	}
+	return sb, err
+}
+
+func (s *Scaler) startRunner(ctx context.Context, r *runner) bool {
+	sb, err := s.launch(ctx, r)
+	s.mu.Lock()
+	if sb == nil {
+		delete(s.runners, r.name)
+	} else {
+		r.sandbox = sb
+		r.created = s.cfg.Now()
+		switch {
+		case err != nil:
+			r.phase = phaseDraining
+			s.wg.Go(sb.Stop)
+		case r.phase == phaseDraining:
+			// The job finished while the backend was still returning the handle.
+			s.drain(r)
+		case r.phase == phaseStarting:
+			r.phase = phaseIdle
+		}
+		s.wg.Go(func() { s.watch(r) })
+	}
+	if err != nil {
+		s.failed++
+		s.recordFailureLocked(sb == nil)
+	} else if sb != nil {
+		s.started++
+	}
+	s.mu.Unlock()
+
+	if err != nil {
+		s.cfg.Logger.Error("Start runner failed", slog.String("runner", r.name), slog.Any("error", err))
+	} else if sb != nil {
+		s.cfg.Logger.Info("Runner sandbox started", slog.String("runner", r.name), slog.Int64("runnerId", r.id))
+		return true
+	}
+	if r.id != 0 {
+		_ = s.cfg.API.RemoveRunner(context.WithoutCancel(ctx), r.id)
+	}
+	// A failed start with a handle still occupies its slot. Other slots
+	// remain available while cleanup is pending.
+	return sb != nil
+}
+
+// Without a handle there will be no exit to trigger another attempt. For
+// failed sandboxes, allow two immediate replacements before backing off.
+func (s *Scaler) recordFailureLocked(noHandle bool) {
+	s.earlyExits++
+	if s.ctx.Err() != nil || (!noHandle && s.earlyExits < 3) {
+		return
+	}
+	if s.retryCancel != nil {
+		s.retryCancel()
+	}
+	exponent := min(max(s.earlyExits-3, 0), 8)
+	delay := min((5*time.Second)<<exponent, 5*time.Minute)
+	s.backoffUntil = s.cfg.Now().Add(delay)
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.retryCancel = cancel
+	timer := time.NewTimer(delay)
+	s.wg.Go(func() {
+		defer cancel()
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+			s.reconcile(s.ctx)
+		}
+	})
 }
 
 // watch forgets a runner when its sandbox exits and backs off when runners keep dying
@@ -298,13 +468,11 @@ func (s *Scaler) watch(r *runner) {
 	delete(s.runners, r.name)
 	early := r.phase == phaseIdle
 	if early {
-		s.earlyExits++
-		if s.earlyExits >= 3 {
-			d := min(time.Duration(1<<min(s.earlyExits-3, 8))*5*time.Second, 5*time.Minute)
-			s.backoffUntil = s.cfg.Now().Add(d)
-		}
+		s.recordFailureLocked(false)
 	}
 	s.mu.Unlock()
+
+	s.reconcile(s.ctx)
 
 	attrs := []any{slog.String("runner", r.name), slog.Any("exit", r.sandbox.Err())}
 	if !early {
@@ -319,6 +487,14 @@ func (s *Scaler) watch(r *runner) {
 
 // Shutdown stops every sandbox and waits for the watchers to finish.
 func (s *Scaler) Shutdown(ctx context.Context) {
+	s.mu.Lock()
+	s.cancel()
+	running := s.reconciling
+	s.mu.Unlock()
+	// A start already in flight may still hand us a sandbox after cancellation.
+	if running != nil {
+		<-running
+	}
 	s.mu.Lock()
 	all := make([]*runner, 0, len(s.runners))
 	for _, r := range s.runners {
