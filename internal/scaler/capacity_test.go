@@ -107,23 +107,30 @@ func (h *harness) failFirstStart(sb Sandbox) {
 }
 
 func TestPartialStartKeepsSlotUntilDone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t, 0, 1)
-		partial := &delayedSandbox{newFakeSandbox()}
-		h.failFirstStart(partial)
-		defer partial.exit()
-		h.scale(t, stats(1))
-		h.scale(t, nil)
-		synctest.Wait()
-		if st := h.s.Stats(); st.Failed != 1 || st.Started != 0 || st.Draining != 1 || !partial.stopped.Load() || h.api.nextID != 1 {
-			t.Fatalf("after partial start: %+v, stop=%t, JIT requests=%d", st, partial.stopped.Load(), h.api.nextID)
-		}
-		partial.exit()
-		synctest.Wait()
-		if st := h.s.Stats(); st.Idle != 1 || st.Draining != 0 || st.Started != 1 {
-			t.Fatalf("after cleanup: %+v", st)
-		}
-	})
+	for _, limit := range []int{1, 4} {
+		t.Run(fmt.Sprintf("max=%d", limit), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t, 0, limit)
+				partial := &delayedSandbox{newFakeSandbox()}
+				defer partial.exit()
+				h.failFirstStart(partial)
+				h.scale(t, stats(limit))
+				synctest.Wait()
+				if st := h.s.Stats(); st.Failed != 1 || st.Draining != 1 || st.Idle != limit-1 || !partial.stopped.Load() || h.api.nextID != limit {
+					t.Fatalf("during cleanup: %+v, stop=%t, JIT requests=%d", st, partial.stopped.Load(), h.api.nextID)
+				}
+				h.scale(t, nil)
+				if h.api.nextID != limit {
+					t.Fatal("reused a slot before cleanup finished")
+				}
+				partial.exit()
+				synctest.Wait()
+				if st := h.s.Stats(); st.Draining != 0 || st.Idle != limit || st.Started != uint64(limit) || h.api.nextID != limit+1 {
+					t.Fatalf("after cleanup: %+v, JIT requests=%d", st, h.api.nextID)
+				}
+			})
+		})
+	}
 }
 
 func TestShutdownBlocksReplacement(t *testing.T) {
@@ -254,5 +261,49 @@ func TestRetryUsesCurrentDemand(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type canceledJIT struct {
+	*fakeAPI
+	requests atomic.Int32
+}
+
+func (a *canceledJIT) GenerateJitRunnerConfig(ctx context.Context, setting *scaleset.RunnerScaleSetJitRunnerSetting, setID int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	if a.requests.Add(1) == 1 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return a.fakeAPI.GenerateJitRunnerConfig(ctx, setting, setID)
+}
+
+func TestCanceledJITDoesNotTriggerRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, 0, 1)
+		h.s.cfg.Now = time.Now
+		api := &canceledJIT{fakeAPI: h.api}
+		h.s.cfg.API = api
+		ctx, cancel := context.WithCancel(t.Context())
+		go h.s.Scale(ctx, stats(1))
+		synctest.Wait()
+		cancel()
+		synctest.Sleep(time.Minute)
+		if st := h.s.Stats(); api.requests.Load() != 1 || st.Started != 0 || st.Failed != 0 {
+			t.Fatalf("canceled JIT was retried or counted as a failure: %+v, requests=%d", st, api.requests.Load())
+		}
+	})
+}
+
+func TestCanceledMessageIsNotAcknowledged(t *testing.T) {
+	h := newHarness(t, 0, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	msg := stats(1)
+	msg.JobAvailableMessages = []*scaleset.JobAvailable{{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 1}}}
+	if err := h.s.Scale(ctx, msg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Scale returned %v, want context.Canceled to preserve the message", err)
+	}
+	if len(h.jobs.acquired) != 0 || h.api.nextID != 0 {
+		t.Fatal("canceled message started work")
 	}
 }

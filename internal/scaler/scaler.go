@@ -130,12 +130,17 @@ func New(ctx context.Context, cfg Config) *Scaler {
 // Scale reacts to one message. A nil message (long poll timeout) only reconciles,
 // which replaces runners that exited and removes surplus idle runners.
 func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
-	if ctx.Err() != nil || s.ctx.Err() != nil {
-		return nil
-	}
 	if msg == nil {
 		s.reconcile(ctx)
 		return nil
+	}
+	// Returning nil acknowledges the message even if cancellation prevented
+	// us from acquiring any of its jobs.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.ctx.Err(); err != nil {
+		return err
 	}
 
 	// Acquire first so GitHub assigns the jobs to this scale set quickly. A failure makes
@@ -341,6 +346,9 @@ func (s *Scaler) launch(ctx context.Context, r *runner) (Sandbox, error) {
 	stop()
 	cancel()
 	if err != nil {
+		if ctx.Err() != nil || s.ctx.Err() != nil {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("generate JIT config: %w", err)
 	}
 	s.mu.Lock()
@@ -396,7 +404,9 @@ func (s *Scaler) startRunner(ctx context.Context, r *runner) bool {
 	if r.id != 0 {
 		_ = s.cfg.API.RemoveRunner(context.WithoutCancel(ctx), r.id)
 	}
-	return false
+	// A failed start with a handle still occupies its slot. Other slots
+	// remain available while cleanup is pending.
+	return sb != nil
 }
 
 // Without a handle there will be no exit to trigger another attempt. For
