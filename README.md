@@ -190,6 +190,8 @@ See [`values.yaml`](charts/gvx-actions-runner/values.yaml) for every value.
 
 The controller logs waiting reasons and the time from Pod creation to the first observation of `Running`. This ends the startup check for that Pod. If a Pod is still `Pending` at the limit, the next successful poll starts cleanup. A change to the Pod between that poll and deletion forces a fresh status check.
 
+For failed Pods, controller logs now show the termination reason and exit code when available. The controller no longer collects the last five lines of container output. To investigate further, check the runner logs separately while the Pod still exists or use your cluster's log archive.
+
 Five minutes is a starting point. Compare startup times with cold and warm caches on your cluster before choosing an operating limit. The [verified](#verified) cold start of about 160 seconds measures the full interval from job queueing to execution.
 
 If the controller cannot link a JIT Secret to its Pod after retries, it tracks both objects until cleanup is confirmed. It uses UID checks and the existing Secret permissions. After a lost create response, a dry-run patch checks the attempt ID and requests only metadata. An unresolved identity can keep a slot occupied.

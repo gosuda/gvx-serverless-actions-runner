@@ -129,7 +129,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 		deleting = deleting || st.metadata.DeletionTimestamp != nil
 		if st.phase == "Succeeded" || st.phase == "Failed" {
 			if st.phase == "Failed" && !h.readOnly && h.err == nil {
-				h.err = fmt.Errorf("pod failed: %s: %s", st.reason, l.api.podLogTail(ctx, l.kopts.Namespace, h.name))
+				h.err = fmt.Errorf("pod failed: %s", st.reason)
 			}
 			close(h.done)
 			if !deleting && !h.readOnly {

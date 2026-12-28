@@ -793,3 +793,37 @@ func TestPodStartupTimeOrigin(t *testing.T) {
 		})
 	}
 }
+
+func TestPodStartupFailureLogsOnlyStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		marker := rand.Text()
+		a := &startupAPI{t: t, status: fmt.Sprintf(`{"phase":"Failed","message":%q,"containerStatuses":[{"state":{"terminated":{"reason":"Error","exitCode":7,"message":%q}}}]}`, marker, marker)}
+		var logReads int
+		l := testKube(t, func(r *http.Request) *http.Response {
+			if strings.HasSuffix(r.URL.Path, "/log") {
+				logReads++
+				return kubeReply(200, marker)
+			}
+			return a.respond(r)
+		})
+		l.logger = slog.New(slog.NewTextHandler(&a.log, nil))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := scaler.New(ctx, scaler.Config{MinRunners: 1, MaxRunners: 1, API: &recoveryAPI{}, Logger: l.logger,
+			Start: func(ctx context.Context, _, _ string) (scaler.Sandbox, error) { return l.Start(ctx, "runner", marker) },
+		})
+		if err := s.Scale(ctx, &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{}}); err != nil {
+			t.Fatal(err)
+		}
+		cancel() // prevent a replacement, leave the watch active
+		advanceStartup(pollInterval)
+		s.Shutdown(t.Context())
+		l.Close()
+		if strings.Contains(a.log.String(), marker) {
+			t.Error("controller log included raw Pod output")
+		}
+		if logReads != 0 || !strings.Contains(a.log.String(), "Error (exit 7)") {
+			t.Error("expected only a termination reason and exit code")
+		}
+	})
+}

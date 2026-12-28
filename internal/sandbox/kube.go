@@ -474,12 +474,3 @@ func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, err
 	}
 	return st, nil
 }
-
-// podLogTail returns the last lines of the runner container log for error reports.
-func (k *kubeAPI) podLogTail(ctx context.Context, ns, name string) string {
-	b, err := k.do(ctx, http.MethodGet, "/api/v1/namespaces/"+ns+"/pods/"+name+"/log?container=runner&tailLines=5", nil)
-	if err != nil {
-		return "log unavailable: " + err.Error()
-	}
-	return strings.Join(strings.Fields(strings.TrimSpace(string(b))), " ")
-}
