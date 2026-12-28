@@ -69,10 +69,16 @@ func run(ctx context.Context, cfg *config.Config) error {
 		}()
 	}
 
-	start, err := prepareBackend(ctx, cfg, logger)
+	backend, err := prepareBackend(ctx, cfg, logger)
 	if err != nil {
 		return err
 	}
+
+	if backend.close != nil {
+		defer backend.close()
+	}
+	cleanup, finish := cleanupContext(ctx)
+	defer finish()
 
 	client, err := newScalesetClient(cfg)
 	if err != nil {
@@ -86,7 +92,7 @@ func run(ctx context.Context, cfg *config.Config) error {
 	if cfg.DeleteScaleSetOnExit {
 		defer func() {
 			logger.Info("Deleting scale set", slog.Int("scaleSetId", set.ID))
-			if err := client.DeleteRunnerScaleSet(context.WithoutCancel(ctx), set.ID); err != nil {
+			if err := client.DeleteRunnerScaleSet(cleanup, set.ID); err != nil {
 				logger.Error("Delete scale set failed", slog.Any("error", err))
 			}
 		}()
@@ -106,18 +112,18 @@ func run(ctx context.Context, cfg *config.Config) error {
 		IdleGrace:    cfg.IdleGrace,
 		API:          client,
 		Jobs:         jobs,
-		Start:        start,
+		Start:        backend.start,
+		Existing:     backend.existing,
 		Logger:       logger.WithGroup("scaler"),
 	})
 	hs.SetStats(sc.Stats)
-	defer sc.Shutdown(context.WithoutCancel(ctx))
+	defer shutdownOnCancel(ctx, cleanup, sc)()
 
 	// Keep the scaler (and its running sandboxes) across session failures; only the
 	// message session is recreated.
 	backoff := time.Second
 	for {
-		err := listen(ctx, client, set.ID, owner, cfg, sc, jobs, hs, logger)
-		hs.SetReady(false)
+		err := listen(ctx, cleanup, client, set.ID, owner, cfg, sc, jobs, hs, logger)
 		if ctx.Err() != nil {
 			logger.Info("Shutting down")
 			return nil
@@ -132,15 +138,23 @@ func run(ctx context.Context, cfg *config.Config) error {
 	}
 }
 
-func listen(ctx context.Context, client *scaleset.Client, setID int, owner string, cfg *config.Config, sc *scaler.Scaler, jobs *sessionHolder, hs *health.Server, logger *slog.Logger) error {
+func listen(ctx, cleanup context.Context, client *scaleset.Client, setID int, owner string, cfg *config.Config, sc *scaler.Scaler, jobs *sessionHolder, hs *health.Server, logger *slog.Logger) error {
 	session, err := client.MessageSessionClient(ctx, setID, owner)
 	if err != nil {
 		return fmt.Errorf("create message session: %w", err)
 	}
-	defer session.Close(context.WithoutCancel(ctx))
+	defer func() {
+		hs.SetReady(false)
+		jobs.set(nil)
+		closeCtx, cancel := context.WithTimeout(cleanup, 10*time.Second)
+		defer cancel()
+		if err := session.Close(closeCtx); err != nil {
+			logger.Warn("Close message session failed", slog.Any("error", err))
+		}
+	}()
 	jobs.set(session)
 
-	l, err := listener.New(session, listener.Config{ScaleSetID: setID, MaxRunners: cfg.MaxRunners, Logger: logger.WithGroup("listener")})
+	l, err := listener.New(boundedSession{session, cleanup}, listener.Config{ScaleSetID: setID, MaxRunners: cfg.MaxRunners, Logger: logger.WithGroup("listener")})
 	if err != nil {
 		return fmt.Errorf("create listener: %w", err)
 	}
@@ -152,27 +166,44 @@ func listen(ctx context.Context, client *scaleset.Client, setID int, owner strin
 	return nil
 }
 
-// prepareBackend validates the sandbox backend and returns its start function.
-func prepareBackend(ctx context.Context, cfg *config.Config, logger *slog.Logger) (scaler.StartFunc, error) {
+type backend struct {
+	start    scaler.StartFunc
+	existing []scaler.Sandbox
+	close    func()
+}
+
+// Inventory must succeed before the listener can request any JIT registrations.
+func prepareBackend(ctx context.Context, cfg *config.Config, logger *slog.Logger) (backend, error) {
 	opts := cfg.SandboxOptions()
 	switch cfg.Backend {
 	case config.BackendKubernetes:
 		kc, err := sandbox.NewKubeLauncher(cfg.KubeOptions(), opts, logger.WithGroup("kube"))
 		if err != nil {
-			return nil, err
+			return backend{}, err
 		}
-		return func(ctx context.Context, name, jit string) (scaler.Sandbox, error) {
+		pods, err := kc.Recover(ctx)
+		if err != nil {
+			kc.Close()
+			return backend{}, err
+		}
+		b := backend{close: kc.Close}
+		for _, h := range pods {
+			b.existing = append(b.existing, h)
+		}
+		logger.Info("Recovered runner Pod inventory", slog.Int("occupied", len(pods)), slog.Int("available", max(0, cfg.MaxRunners-len(pods))))
+		b.start = func(ctx context.Context, name, jit string) (scaler.Sandbox, error) {
 			h, err := kc.Start(ctx, name, jit)
 			if h == nil {
 				return nil, err
 			}
 			return h, err
-		}, nil
+		}
+		return b, nil
 	default:
 		l := sandbox.NewLauncher(opts, logger.WithGroup("sandbox"))
 		v, err := l.Version(ctx)
 		if err != nil {
-			return nil, err
+			return backend{}, err
 		}
 		logger.Info("Found rungvx", slog.String("version", v))
 		if cfg.PrePull {
@@ -183,13 +214,13 @@ func prepareBackend(ctx context.Context, cfg *config.Config, logger *slog.Logger
 				logger.Info("Runner image cached", slog.String("image", cfg.RunnerImage), slog.Duration("took", time.Since(t)))
 			}
 		}
-		return func(ctx context.Context, name, jit string) (scaler.Sandbox, error) {
+		return backend{start: func(ctx context.Context, name, jit string) (scaler.Sandbox, error) {
 			h, err := l.Start(ctx, name, jit)
 			if h == nil {
 				return nil, err
 			}
 			return h, err
-		}, nil
+		}}, nil
 	}
 }
 

@@ -3,6 +3,8 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -12,7 +14,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -24,15 +25,16 @@ import (
 const KubeCacheDir = "/cache"
 
 const (
-	saDir          = "/var/run/secrets/kubernetes.io/serviceaccount"
-	labelName      = "app.kubernetes.io/name"
-	labelComponent = "app.kubernetes.io/component"
-	labelScaleSet  = "gvx.gosuda.org/scale-set"
-	labelRunner    = "gvx.gosuda.org/runner"
-	jitSecretKey   = "jitconfig"
-	pollInterval   = 3 * time.Second
-	janitorEvery   = 30 * time.Second
-	runnerUID      = 65532
+	saDir             = "/var/run/secrets/kubernetes.io/serviceaccount"
+	labelName         = "app.kubernetes.io/name"
+	labelComponent    = "app.kubernetes.io/component"
+	labelScaleSet     = "gvx.gosuda.org/scale-set"
+	labelRunner       = "gvx.gosuda.org/runner"
+	jitSecretKey      = "jitconfig"
+	pollInterval      = 3 * time.Second
+	annotationOwner   = "gvx.gosuda.org/owner"
+	annotationAttempt = "gvx.gosuda.org/attempt"
+	runnerUID         = 65532
 )
 
 // KubeOptions configures runner Pods.
@@ -50,6 +52,8 @@ type KubeOptions struct {
 	RuntimeClass    string
 	ImagePullPolicy string
 	ScaleSetName    string
+	RegistrationURL string
+	RunnerGroup     string
 	Tolerations     []map[string]any
 }
 
@@ -59,7 +63,9 @@ type KubeLauncher struct {
 	opts   Options
 	api    *kubeAPI
 	logger *slog.Logger
-	once   sync.Once
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 // NewKubeLauncher returns a launcher that uses the in-cluster service account.
@@ -77,37 +83,28 @@ func NewKubeLauncher(kopts KubeOptions, opts Options, logger *slog.Logger) (*Kub
 	if kopts.ImagePullPolicy == "" {
 		kopts.ImagePullPolicy = "IfNotPresent"
 	}
-	return &KubeLauncher{kopts: kopts, opts: opts, api: api, logger: logger}, nil
+	return newKubeLauncher(kopts, opts, api, logger), nil
 }
 
-// kubeHandle is a runner Pod.
-type kubeHandle struct {
-	l      *KubeLauncher
-	name   string
-	done   chan struct{}
-	err    error
-	stopMu sync.Once
+func newKubeLauncher(kopts KubeOptions, opts Options, api *kubeAPI, logger *slog.Logger) *KubeLauncher {
+	// A canceled create request must not also cancel observation of that Pod.
+	ctx, cancel := context.WithCancel(context.Background())
+	return &KubeLauncher{kopts: kopts, opts: opts, api: api, logger: logger, ctx: ctx, cancel: cancel}
 }
 
-func (h *kubeHandle) Done() <-chan struct{} { return h.done }
-func (h *kubeHandle) Err() error            { return h.err }
+// Close stops all Kubernetes API work. A canceled watch is not proof of Pod exit.
+func (l *KubeLauncher) Close() {
+	l.cancel()
+	l.wg.Wait()
+}
 
-// Stop deletes the Pod and waits until it is gone. The owned Secret goes with it.
-func (h *kubeHandle) Stop() {
-	h.stopMu.Do(func() {
-		grace := int64(h.l.opts.StopTimeout / time.Second)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		if err := h.l.api.deletePod(ctx, h.l.kopts.Namespace, h.name, grace); err != nil {
-			h.l.logger.Warn("Delete runner Pod failed", slog.String("pod", h.name), slog.Any("error", err))
-		}
-	})
-	<-h.done
+// A label alone can collide after sanitizing or truncating a scale set name.
+func (l *KubeLauncher) owner() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(l.kopts.RegistrationURL+"\x00"+l.kopts.RunnerGroup+"\x00"+l.kopts.ScaleSetName)))
 }
 
 // Start creates the JIT Secret and the runner Pod, then watches the Pod until it ends.
 func (l *KubeLauncher) Start(ctx context.Context, name, jitConfig string) (*kubeHandle, error) {
-	l.once.Do(func() { go l.janitor(context.WithoutCancel(ctx)) })
 	podName := dnsName(name)
 	ns := l.kopts.Namespace
 	labels := l.labels(podName)
@@ -118,89 +115,49 @@ func (l *KubeLauncher) Start(ctx context.Context, name, jitConfig string) (*kube
 		"type":       "Opaque",
 		"stringData": map[string]string{jitSecretKey: jitConfig},
 	}
-	if _, err := l.api.do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/secrets", secret); err != nil {
+	secretBody, err := l.api.do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/secrets", secret)
+	if err != nil {
 		return nil, fmt.Errorf("create JIT secret: %w", err)
 	}
-	podBody, err := l.api.do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", l.podSpec(podName, name, labels))
+
+	// Resolve a lost create response without ever deleting a same-name replacement.
+	attempt := rand.Text()
+	spec := l.podSpec(podName, name, labels)
+	spec["metadata"].(map[string]any)["annotations"] = map[string]string{
+		annotationOwner: l.owner(), annotationAttempt: attempt,
+	}
+	podBody, err := l.api.do(ctx, http.MethodPost, "/api/v1/namespaces/"+ns+"/pods", spec)
+	var pod podInfo
+	if err == nil {
+		if err = json.Unmarshal(podBody, &pod); err == nil && pod.Metadata.UID == "" {
+			err = errors.New("missing Pod UID")
+		}
+	}
 	if err != nil {
-		_, _ = l.api.do(context.WithoutCancel(ctx), http.MethodDelete, "/api/v1/namespaces/"+ns+"/secrets/"+podName, nil)
-		return nil, fmt.Errorf("create runner Pod: %w", err)
-	}
-	var pod struct {
-		Metadata struct {
-			UID string `json:"uid"`
-		} `json:"metadata"`
-	}
-	if err := json.Unmarshal(podBody, &pod); err == nil && pod.Metadata.UID != "" {
-		// Let the garbage collector delete the Secret together with the Pod.
-		patch := map[string]any{"metadata": map[string]any{"ownerReferences": []map[string]any{{
-			"apiVersion": "v1", "kind": "Pod", "name": podName, "uid": pod.Metadata.UID,
-		}}}}
-		if _, err := l.api.patch(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+podName, patch); err != nil {
-			l.logger.Warn("Set Secret owner failed", slog.String("pod", podName), slog.Any("error", err))
-		}
-	}
-
-	h := &kubeHandle{l: l, name: podName, done: make(chan struct{})}
-	go l.watch(ctx, h)
-	return h, nil
-}
-
-// watch polls the Pod phase and deletes the Pod once its runner exits.
-func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
-	defer close(h.done)
-	ns := l.kopts.Namespace
-	t := time.NewTicker(pollInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			h.stopMu.Do(func() {
-				_ = l.api.deletePod(context.WithoutCancel(ctx), ns, h.name, int64(l.opts.StopTimeout/time.Second))
-			})
-			h.err = ctx.Err()
-			return
-		case <-t.C:
-		}
-		st, err := l.api.podStatus(ctx, ns, h.name)
-		switch {
-		case errors.Is(err, errNotFound):
-			if h.err == nil {
-				h.err = errors.New("pod deleted")
-			}
-			return
-		case err != nil:
-			l.logger.Debug("Read Pod status failed", slog.String("pod", h.name), slog.Any("error", err))
-			continue
-		}
-		switch st.phase {
-		case "Succeeded", "Failed":
-			if st.phase == "Failed" {
-				h.err = fmt.Errorf("pod failed: %s: %s", st.reason, l.api.podLogTail(ctx, ns, h.name))
-			}
-			_ = l.api.deletePod(context.WithoutCancel(ctx), ns, h.name, 0)
-			return
-		}
-	}
-}
-
-// janitor deletes finished runner Pods of this scale set, such as Pods that a previous
-// controller instance left behind while their jobs were still running.
-func (l *KubeLauncher) janitor(ctx context.Context) {
-	sel := url.QueryEscape(labelScaleSet + "=" + labelValue(l.kopts.ScaleSetName) + "," + labelComponent + "=runner")
-	for {
-		for _, phase := range []string{"Succeeded", "Failed"} {
-			path := "/api/v1/namespaces/" + l.kopts.Namespace + "/pods?labelSelector=" + sel + "&fieldSelector=" + url.QueryEscape("status.phase="+phase)
-			if _, err := l.api.do(ctx, http.MethodDelete, path, nil); err != nil {
-				l.logger.Debug("Janitor sweep failed", slog.Any("error", err))
+		var secretInfo podInfo
+		if json.Unmarshal(secretBody, &secretInfo) == nil && secretInfo.Metadata.UID != "" {
+			clean, cancel := context.WithTimeout(l.ctx, 10*time.Second)
+			defer cancel()
+			_, e := l.api.do(clean, http.MethodDelete, "/api/v1/namespaces/"+ns+"/secrets/"+podName, deleteOptions(secretInfo.Metadata.UID))
+			if e != nil && !errors.Is(e, errNotFound) {
+				l.logger.Warn("Delete JIT Secret failed", slog.String("secret", podName), slog.Any("error", e))
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(janitorEvery):
+		var h *kubeHandle
+		if status, ok := errors.AsType[*kubeError](err); !ok || status.code >= 500 || status.code == http.StatusRequestTimeout {
+			h = l.observe(l.ctx, &kubeHandle{name: podName, attempt: attempt})
 		}
+		return h, fmt.Errorf("create runner Pod: %w", err)
 	}
+
+	// Let the garbage collector delete the Secret together with the Pod.
+	patch := map[string]any{"metadata": map[string]any{"ownerReferences": []map[string]any{{
+		"apiVersion": "v1", "kind": "Pod", "name": podName, "uid": pod.Metadata.UID,
+	}}}}
+	if _, err := l.api.patch(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+podName, patch); err != nil {
+		l.logger.Warn("Set Secret owner failed", slog.String("pod", podName), slog.Any("error", err))
+	}
+	return l.trackPod(l.ctx, podName, pod.Metadata.UID), nil
 }
 
 func (l *KubeLauncher) labels(podName string) map[string]string {
@@ -409,17 +366,30 @@ func (k *kubeAPI) send(ctx context.Context, method, path, contentType string, bo
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, errNotFound
 	}
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, bytes.TrimSpace(b))
+		return nil, &kubeError{method: method, path: path, code: resp.StatusCode}
 	}
-	return b, nil
+	return b, err
 }
 
-type podState struct{ phase, reason string }
+type kubeError struct {
+	method, path string
+	code         int
+}
+
+func (e *kubeError) Error() string {
+	// API error bodies may echo a rejected Secret.
+	return fmt.Sprintf("%s %s: %d %s", e.method, e.path, e.code, http.StatusText(e.code))
+}
+
+type podState struct {
+	phase, reason string
+	metadata      objectMeta
+}
 
 func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, error) {
 	b, err := k.do(ctx, http.MethodGet, "/api/v1/namespaces/"+ns+"/pods/"+name, nil)
@@ -427,7 +397,8 @@ func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, err
 		return podState{}, err
 	}
 	var p struct {
-		Status struct {
+		Metadata objectMeta `json:"metadata"`
+		Status   struct {
 			Phase             string `json:"phase"`
 			Reason            string `json:"reason"`
 			ContainerStatuses []struct {
@@ -443,7 +414,7 @@ func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, err
 	if err := json.Unmarshal(b, &p); err != nil {
 		return podState{}, err
 	}
-	st := podState{phase: p.Status.Phase, reason: p.Status.Reason}
+	st := podState{metadata: p.Metadata, phase: p.Status.Phase, reason: p.Status.Reason}
 	for _, c := range p.Status.ContainerStatuses {
 		if t := c.State.Terminated; t != nil {
 			st.reason = fmt.Sprintf("%s (exit %d)", t.Reason, t.ExitCode)
@@ -459,13 +430,4 @@ func (k *kubeAPI) podLogTail(ctx context.Context, ns, name string) string {
 		return "log unavailable: " + err.Error()
 	}
 	return strings.Join(strings.Fields(strings.TrimSpace(string(b))), " ")
-}
-
-func (k *kubeAPI) deletePod(ctx context.Context, ns, name string, grace int64) error {
-	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s?gracePeriodSeconds=%d", ns, name, grace)
-	_, err := k.do(ctx, http.MethodDelete, path, map[string]any{"propagationPolicy": "Background"})
-	if errors.Is(err, errNotFound) {
-		return nil
-	}
-	return err
 }
