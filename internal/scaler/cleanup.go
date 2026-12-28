@@ -87,8 +87,8 @@ func observeRetry(ctx context.Context, retry *atomic.Bool) context.Context {
 	})
 }
 
-// Once the sandbox is gone, exit is nil and the same watcher keeps the
-// registration until success, a permanent refusal or the cleanup deadline.
+// Retirement yields to the watcher on exit. Final cleanup passes a nil exit
+// channel and retains the ID until success, refusal or the shared deadline.
 func (s *Scaler) retryDeregister(ctx context.Context, r *runner, exit <-chan struct{}) bool {
 	for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, time.Minute) {
 		select {
@@ -130,18 +130,26 @@ func (s *Scaler) retryDeregister(ctx context.Context, r *runner, exit <-chan str
 	return false
 }
 
-// One watcher owns each runner until exit or shutdown. GitHub can refuse
-// deregistration when an apparently idle runner has just accepted a job.
-func (s *Scaler) awaitExit(r *runner) bool {
+// A sandbox can exit while the SDK is still retrying DELETE. Let the watcher
+// release its slot immediately. Shutdown joins the registration task even if
+// the watcher has already returned, so its result must never block the sender.
+func (s *Scaler) awaitShutdownExit(r *runner) bool {
+	result := make(chan bool, 1)
+	s.wg.Go(func() { result <- s.finishDeregistration(r) })
 	select {
 	case <-r.sandbox.Done():
 		return true
-	case <-s.cleanup.stopping:
-	}
-	if err := s.deregister(s.cleanup.ctx, r); err != nil {
-		s.cleanup.pending.Add(1)
-		s.cfg.Logger.Warn("Keeping sandbox after failed deregistration", slog.String("runner", r.name), slog.Any("reason", err))
-		return false
+	case removed := <-result:
+		// Both channels may be ready. Never stop a confirmed exit.
+		select {
+		case <-r.sandbox.Done():
+			return true
+		default:
+		}
+		if !removed {
+			s.cfg.Logger.Warn("Keeping sandbox after failed deregistration", slog.String("runner", r.name), slog.Int64("runnerId", r.id))
+			return false
+		}
 	}
 	s.stop(r)
 	select {
@@ -166,10 +174,12 @@ func (s *Scaler) stop(r *runner) {
 	})
 }
 
-func (s *Scaler) removeExited(r *runner) {
-	if !s.retryDeregister(s.cleanup.ctx, r, nil) {
-		s.cleanup.pending.Add(1)
+func (s *Scaler) finishDeregistration(r *runner) bool {
+	if s.retryDeregister(s.cleanup.ctx, r, nil) {
+		return true
 	}
+	s.cleanup.pending.Add(1)
+	return false
 }
 
 // Recovered Pods occupy slots but may be busy. There is no trusted GitHub

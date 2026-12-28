@@ -444,7 +444,7 @@ func (s *Scaler) startRunner(ctx context.Context, r *runner) bool {
 		return true
 	}
 	if sb == nil && r.id != 0 {
-		s.wg.Go(func() { s.removeExited(r) })
+		s.wg.Go(func() { s.finishDeregistration(r) })
 	}
 	// A failed start with a handle still occupies its slot. Other slots
 	// remain available while cleanup is pending.
@@ -481,8 +481,13 @@ func (s *Scaler) recordFailureLocked(noHandle bool) {
 // watch forgets a runner when its sandbox exits and backs off when runners keep dying
 // before they take a job.
 func (s *Scaler) watch(r *runner) {
-	if !s.awaitExit(r) {
-		return
+	select {
+	case <-r.sandbox.Done():
+		defer s.finishDeregistration(r)
+	case <-s.cleanup.stopping:
+		if !s.awaitShutdownExit(r) {
+			return
+		}
 	}
 	s.mu.Lock()
 	delete(s.runners, r.name)
@@ -500,7 +505,6 @@ func (s *Scaler) watch(r *runner) {
 	} else {
 		s.cfg.Logger.Info("Runner sandbox exited", attrs...)
 	}
-	s.removeExited(r)
 }
 
 // Stats returns a snapshot for metrics.

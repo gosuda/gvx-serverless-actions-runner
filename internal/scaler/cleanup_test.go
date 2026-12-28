@@ -304,7 +304,19 @@ func TestShutdownTakesOverRetirement(t *testing.T) {
 
 // Let the real SDK exhaust its four retries before the first successful DELETE.
 type unavailableDeletes struct {
-	calls []time.Time
+	calls         []time.Time
+	onFirstDelete func()
+}
+
+func (u *unavailableDeletes) client(t *testing.T) *scaleset.Client {
+	t.Helper()
+	client, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
+		GitHubConfigURL: "https://github.com/o/r", PersonalAccessToken: "test",
+	}, scaleset.WithHTTPClient(u))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
 }
 
 func (u *unavailableDeletes) Do(r *http.Request) (*http.Response, error) {
@@ -318,6 +330,9 @@ func (u *unavailableDeletes) Do(r *http.Request) (*http.Response, error) {
 		body = fmt.Sprintf(`{"url":"https://actions.test/","token":"%s.%s."}`, header, claims)
 	case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/1"):
 		u.calls = append(u.calls, time.Now())
+		if len(u.calls) == 1 && u.onFirstDelete != nil {
+			u.onFirstDelete()
+		}
 		code = http.StatusNoContent
 		if len(u.calls) <= 5 {
 			code = http.StatusServiceUnavailable
@@ -328,17 +343,109 @@ func (u *unavailableDeletes) Do(r *http.Request) (*http.Response, error) {
 	return &http.Response{Request: r, StatusCode: code, Status: fmt.Sprintf("%d %s", code, http.StatusText(code)), Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
+func TestShutdownRetriesDeregistrationAcrossExit(t *testing.T) {
+	for _, order := range []string{"before shutdown", "during first DELETE", "after stop"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t, 0, 1)
+				stub := &unavailableDeletes{}
+				h.s.cfg.API = &cleanupAPI{h.api, stub.client(t).RemoveRunner}
+				h.scale(t, stats(1))
+				name, sb := h.live(t)
+				msg := stats(0)
+				msg.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: name}}
+				msg.JobCompletedMessages = []*scaleset.JobCompleted{{RunnerName: name, Result: "succeeded"}}
+				h.scale(t, msg)
+				if h.s.Stats().Draining != 1 {
+					t.Fatal("expected one completed runner awaiting exit")
+				}
+
+				switch order {
+				case "before shutdown":
+					sb.exit()
+					synctest.Wait()
+				case "during first DELETE":
+					stub.onFirstDelete = sb.exit
+				}
+				start := time.Now()
+				finished := make(chan struct{})
+				go func() {
+					h.s.Shutdown(t.Context())
+					close(finished)
+				}()
+				synctest.Wait() // the SDK is backing off after its first 503
+				if order != "after stop" && h.s.Stats().Draining != 0 {
+					t.Error("confirmed exit still occupies a slot during deregistration")
+				}
+				if sb.stopped.Load() {
+					t.Error("stopped a sandbox before successful deregistration")
+				}
+				<-finished
+				elapsed, pending := time.Since(start), h.s.cleanup.pending.Load()
+				if len(stub.calls) != 6 || pending != 0 || h.s.Stats().Draining != 0 || elapsed >= ShutdownTimeout {
+					t.Fatalf("elapsed=%v DELETEs=%d pending=%d stats=%+v", elapsed, len(stub.calls), pending, h.s.Stats())
+				}
+				if stub.calls[5].Sub(stub.calls[4]) < time.Second || sb.stopped.Load() != (order == "after stop") {
+					t.Fatalf("DELETEs=%v stopped=%t", stub.calls, sb.stopped.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestShutdownUnresolvedDeregistration(t *testing.T) {
+	unavailable := errors.New("503 Service Unavailable")
+	for _, tc := range []struct {
+		name  string
+		exits bool
+		err   error
+		calls int
+		wait  time.Duration
+	}{
+		{"exit with busy refusal", true, scaleset.JobStillRunningError, 1, 0},
+		{"exit with other 404", true, scaleset.NotFoundError, 1, 0},
+		{"exit while rate limited", true, &scaleset.RateLimitError{RetryAfter: time.Hour}, 1, ShutdownTimeout},
+		{"exit with persistent 503", true, unavailable, 7, ShutdownTimeout},
+		{"503 then busy refusal", false, scaleset.JobStillRunningError, 2, time.Second},
+		{"503 then other 404", false, scaleset.NotFoundError, 2, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t, 0, 1)
+				h.scale(t, stats(1))
+				name, sb := h.live(t)
+				msg := stats(0)
+				msg.JobCompletedMessages = []*scaleset.JobCompleted{{RunnerName: name}}
+				h.scale(t, msg)
+				var calls int
+				h.s.cfg.API = &cleanupAPI{h.api, func(context.Context, int64) error {
+					calls++
+					if tc.exits {
+						sb.exit()
+					} else if calls == 1 {
+						return unavailable
+					}
+					return tc.err
+				}}
+				start := time.Now()
+				h.s.Shutdown(t.Context())
+				if elapsed := time.Since(start); elapsed != tc.wait || calls != tc.calls || sb.stopped.Load() {
+					t.Fatalf("wait=%v calls=%d stopped=%t", elapsed, calls, sb.stopped.Load())
+				}
+				if pending := h.s.cleanup.pending.Load(); pending != 1 || (h.s.Stats().Draining == 0) != tc.exits {
+					t.Fatalf("pending=%d stats=%+v, exited=%t", pending, h.s.Stats(), tc.exits)
+				}
+			})
+		})
+	}
+}
+
 func TestExitedRunnerRetriesAfterSDKExhaustion(t *testing.T) {
 	for _, cause := range []string{"natural exit", "no handle"} {
 		t.Run(cause, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				stub := &unavailableDeletes{}
-				client, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
-					GitHubConfigURL: "https://github.com/o/r", PersonalAccessToken: "test",
-				}, scaleset.WithHTTPClient(stub))
-				if err != nil {
-					t.Fatal(err)
-				}
+				client := stub.client(t)
 				h := newHarness(t, 1, 1)
 				h.s.cfg.Now = time.Now
 				h.s.cfg.API = &cleanupAPI{h.api, func(ctx context.Context, id int64) error {
