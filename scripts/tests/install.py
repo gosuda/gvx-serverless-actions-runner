@@ -24,6 +24,12 @@ case "$cmd" in
   uname) if [ "$1" = -s ]; then echo "$OS"; else echo "$ARCH"; fi ;;
   id) echo 0 ;;
   xattr|useradd) exit 0 ;;
+  sleep)
+    echo wait >> "$LOG"
+    if [ -f "$ROOT/starting" ]; then
+      rm -f "$ROOT/starting"
+      touch "$ROOT/running/mac"
+    fi ;;
   curl)
     file=${last##*/}
     echo "fetch $file" >> "$LOG"
@@ -55,8 +61,15 @@ case "$cmd" in
       list-units) for f in "$ROOT"/running/*; do [ ! -f "$f" ] || echo "${f##*/} loaded active running"; done ;;
       print)
         [ "$last" = gui/0 ] && exit 0
-        [ -f "$ROOT/running/mac" ] || exit 113
-        echo "state = running" ;;
+        [ -f "$ROOT/loaded" ] || exit 113
+        if [ -f "$ROOT/running/mac" ]; then
+          echo "state = running"
+        elif [ -f "$ROOT/starting" ] || [ "$FAULT" = timeout ]; then
+          echo "state = spawn scheduled"
+        else
+          echo "state = not running"
+          echo "last exit code = 1"
+        fi ;;
       is-active) test -f "$ROOT/running/$last" ;;
       daemon-reload) echo reload >> "$LOG" ;;
       start|stop|bootstrap|bootout)
@@ -66,9 +79,17 @@ case "$cmd" in
         for service do
           echo "$action $service" >> "$LOG"
           case "$action" in
-            stop|bootout) rm -f "$ROOT/running/$service" ;;
+            stop|bootout) rm -f "$ROOT/running/$service" "$ROOT/loaded" "$ROOT/starting" ;;
             start|bootstrap)
-              if [ "$FAULT" = inactive ] && [ ! -f "$ROOT/failed" ]; then
+              if [ "$action" = bootstrap ]; then
+                touch "$ROOT/loaded"
+                if [ "$FAULT" = fresh ]; then exit 0; fi
+                if [ "$FAULT" = delayed ] || { [ "$FAULT" = inactive ] && [ -f "$ROOT/failed" ]; }; then
+                  touch "$ROOT/starting"
+                  exit 0
+                fi
+              fi
+              if { [ "$FAULT" = inactive ] || [ "$FAULT" = timeout ]; } && [ ! -f "$ROOT/failed" ]; then
                 touch "$ROOT/failed"
                 exit 0
               fi
@@ -98,7 +119,7 @@ def archive(path, member, fault):
 
 
 class Installer(unittest.TestCase):
-    def run_case(self, system, arch, fault, running=True):
+    def run_case(self, system, arch, fault, running=True, loaded=False):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             mac = system == "darwin"
@@ -120,7 +141,7 @@ class Installer(unittest.TestCase):
                 (root / "real" / cmd).symlink_to(shutil.which(cmd))
             for cmd in "awk cat chmod dirname grep gzip head ln mkdir mktemp rm sed shasum sha256sum tar touch".split():
                 (root / "mock" / cmd).symlink_to(shutil.which(cmd))
-            for cmd in "uname id useradd xattr curl plutil install mv cp systemctl launchctl".split():
+            for cmd in "uname id useradd xattr curl plutil install mv cp systemctl launchctl sleep".split():
                 path = root / "mock" / cmd
                 path.write_text(STUB)
                 path.chmod(0o755)
@@ -193,13 +214,16 @@ class Installer(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr + events)
                 self.assertEqual(files[1].read_bytes(), local.read_bytes())
                 self.assertEqual(env.read_bytes(), CUSTOM)
-                self.assertEqual([f.name for f in (root / "running").iterdir()], ["mac"] if mac else [])
+                self.assertEqual(list((root / "running").iterdir()), [])
+                self.assertEqual((root / "loaded").exists(), mac)
                 return
 
             binary.mkdir()
             config.mkdir(parents=True)
             for file in files:
                 file.write_bytes(CUSTOM if file == env else b"old " + file.name.encode())
+            if mac and (running or loaded):
+                (root / "loaded").touch()
             if running:
                 for name in services:
                     (root / "running" / name).touch()
@@ -209,7 +233,11 @@ class Installer(unittest.TestCase):
             self.assertCountEqual(
                 [p.name for p in (root / "running").iterdir()], services if running else [], message
             )
-            if fault == "update":
+            if mac:
+                self.assertEqual((root / "loaded").exists(), running or loaded, message)
+            if fault in ("update", "delayed"):
+                if fault == "delayed":
+                    self.assertIn("wait", events)
                 self.assertEqual(result.returncode, 0, message)
                 self.assertEqual([file.read_bytes() for file in files[:2]], [PROGRAM, PROGRAM])
                 self.assertNotEqual(unit.read_bytes(), old[2])
@@ -223,7 +251,7 @@ class Installer(unittest.TestCase):
                     self.assertNotRegex(events, r"stop |bootout |bootstrap |start ")
                 return
             self.assertNotEqual(result.returncode, 0, message)
-            if fault in ("replace", "restart", "inactive"):
+            if fault in ("replace", "restart", "inactive", "timeout"):
                 self.assertTrue((root / "failed").exists(), message)
                 self.assertIn(f"write {files[0]}", events)
                 if running:
@@ -253,13 +281,16 @@ class Installer(unittest.TestCase):
                 "update",
             ]
             if target[0] == "darwin":
-                faults.append("lint")
+                faults.extend(["lint", "delayed", "timeout"])
             for fault in faults:
                 with self.subTest(target=target, fault=fault):
                     self.run_case(*target, fault)
             for fault in ["replace", "update"]:
                 with self.subTest(target=target, fault=fault, running=False):
                     self.run_case(*target, fault, running=False)
+                if target[0] == "darwin":
+                    with self.subTest(target=target, fault=fault, running=False, loaded=True):
+                        self.run_case(*target, fault, running=False, loaded=True)
 
 
 if __name__ == "__main__":

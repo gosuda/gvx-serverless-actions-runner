@@ -67,8 +67,11 @@ finish() {
     restore "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner" || failed=1
     restore "$PLIST_STAGE/unit" "$PLIST" || failed=1
     if [ "$created_env" = 1 ]; then rm -f "$ENV_FILE" || failed=1; fi
-    if [ "$running" = 1 ] && ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-      load_agent || failed=1
+    if [ "$running" = 1 ]; then
+      if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+        launchctl bootstrap "$DOMAIN" "$PLIST" || failed=1
+      fi
+      wait_for_agent || failed=1
     fi
   fi
   if [ "$failed" = 1 ]; then
@@ -187,9 +190,25 @@ xattr -d com.apple.quarantine "$BIN_STAGE/gvx-actions-runner" 2>/dev/null || tru
 head -1 "$TMP/version"
 "$BIN_STAGE/gvx-actions-runner" version
 
-load_agent() {
-  launchctl bootstrap "$DOMAIN" "$PLIST" || return 1
-  launchctl print "$DOMAIN/$LABEL" >/dev/null
+agent_running() {
+  grep -q '^[[:space:]]*state = running[[:space:]]*$' "$TMP/state"
+}
+
+# A successful bootstrap only means the job was registered. Give launchd
+# time to spawn a previously running agent on both upgrade and rollback.
+wait_for_agent() {
+  remaining=10
+  while :; do
+    if launchctl print "$DOMAIN/$LABEL" > "$TMP/state" 2>/dev/null; then
+      if agent_running; then return 0; fi
+      if grep -q '^[[:space:]]*last exit code = [1-9]' "$TMP/state"; then break; fi
+    fi
+    [ "$remaining" -gt 0 ] || break
+    remaining=$((remaining - 1))
+    sleep 1 || return 1
+  done
+  echo "$LABEL failed to reach the running state" >&2
+  return 1
 }
 
 # A new agent is loaded immediately. Leave an intentionally stopped or
@@ -198,7 +217,7 @@ running=0
 load=0
 if launchctl print "$DOMAIN/$LABEL" > "$TMP/state" 2>/dev/null; then
   [ -f "$PLIST" ] || { echo "Missing plist for loaded agent $LABEL" >&2; exit 1; }
-  if grep -q '^[[:space:]]*state = running' "$TMP/state"; then running=1; load=1; fi
+  if agent_running; then running=1; load=1; fi
 elif [ ! -f "$PLIST" ]; then
   load=1
 fi
@@ -214,7 +233,13 @@ if [ ! -e "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
 fi
 if [ "$load" = 1 ]; then
   starting=1
-  load_agent
+  launchctl bootstrap "$DOMAIN" "$PLIST"
+  if [ "$running" = 1 ]; then
+    wait_for_agent
+  else
+    # A fresh install still needs credentials before it can run.
+    launchctl print "$DOMAIN/$LABEL" >/dev/null
+  fi
 fi
 rollback=0
 
