@@ -3,16 +3,18 @@ package scaler
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
-	"time"
-
-	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/actions/scaleset"
 )
@@ -294,6 +296,146 @@ func TestShutdownTakesOverRetirement(t *testing.T) {
 				h.s.Shutdown(context.Background())
 				if time.Since(start) != 0 || !sb.stopped.Load() || calls.Load() != 2 || !slices.Equal(h.api.removed, []int64{1}) || h.api.nextID != 1 {
 					t.Fatalf("shutdown took %v, stopped=%t calls=%d removed=%v JIT=%d", time.Since(start), sb.stopped.Load(), calls.Load(), h.api.removed, h.api.nextID)
+				}
+			})
+		})
+	}
+}
+
+// Let the real SDK exhaust its four retries before the first successful DELETE.
+type unavailableDeletes struct {
+	calls []time.Time
+}
+
+func (u *unavailableDeletes) Do(r *http.Request) (*http.Response, error) {
+	code, body := http.StatusOK, ""
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/registration-token"):
+		code, body = http.StatusCreated, `{"token":"test"}`
+	case strings.HasSuffix(r.URL.Path, "/runner-registration"):
+		header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
+		claims := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, time.Now().Add(time.Hour).Unix())))
+		body = fmt.Sprintf(`{"url":"https://actions.test/","token":"%s.%s."}`, header, claims)
+	case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/1"):
+		u.calls = append(u.calls, time.Now())
+		code = http.StatusNoContent
+		if len(u.calls) <= 5 {
+			code = http.StatusServiceUnavailable
+		}
+	default:
+		return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL)
+	}
+	return &http.Response{Request: r, StatusCode: code, Status: fmt.Sprintf("%d %s", code, http.StatusText(code)), Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestExitedRunnerRetriesAfterSDKExhaustion(t *testing.T) {
+	for _, cause := range []string{"natural exit", "no handle"} {
+		t.Run(cause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stub := &unavailableDeletes{}
+				client, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
+					GitHubConfigURL: "https://github.com/o/r", PersonalAccessToken: "test",
+				}, scaleset.WithHTTPClient(stub))
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := newHarness(t, 1, 1)
+				h.s.cfg.Now = time.Now
+				h.s.cfg.API = &cleanupAPI{h.api, func(ctx context.Context, id int64) error {
+					if id == 1 {
+						return client.RemoveRunner(ctx, id)
+					}
+					return h.api.RemoveRunner(ctx, id)
+				}}
+				if cause == "no handle" {
+					h.failFirstStart(nil)
+				}
+				h.scale(t, stats(0))
+				if cause == "natural exit" {
+					_, sb := h.live(t)
+					sb.exit()
+				}
+				synctest.Wait()
+				if st := h.s.Stats(); st.Draining != 0 || (cause == "natural exit" && st.Idle != 1) {
+					t.Fatalf("a pending deregistration occupied a sandbox slot: %+v", st)
+				}
+				time.Sleep(5 * time.Second) // includes the existing failed-start backoff
+				synctest.Wait()
+				if h.api.nextID != 2 || h.s.Stats().Idle != 1 {
+					t.Fatalf("replacement stalled during deregistration: JIT=%d stats=%+v", h.api.nextID, h.s.Stats())
+				}
+				time.Sleep(time.Hour)
+				synctest.Wait()
+				if len(stub.calls) != 6 || stub.calls[5].Sub(stub.calls[4]) < time.Second {
+					t.Fatalf("DELETE times = %v, want one successful retry after five 503s", stub.calls)
+				}
+				h.s.Shutdown(t.Context())
+				if len(stub.calls) != 6 || h.s.cleanup.pending.Load() != 0 {
+					t.Fatalf("after shutdown: deletes=%d pending=%d", len(stub.calls), h.s.cleanup.pending.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestExitedRunnerContinuesBackoffThroughShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, 0, 1)
+		start := time.Now()
+		var calls []time.Duration
+		h.s.cfg.API = &cleanupAPI{h.api, func(ctx context.Context, id int64) error {
+			calls = append(calls, time.Since(start))
+			if len(calls) < 3 {
+				return errors.New("503 Service Unavailable")
+			}
+			return h.api.RemoveRunner(ctx, id)
+		}}
+		h.scale(t, stats(1))
+		_, sb := h.live(t)
+		h.scale(t, stats(0))
+		sb.exit()
+		synctest.Wait()
+		h.s.Shutdown(t.Context())
+		if !slices.Equal(calls, []time.Duration{0, time.Second, 3 * time.Second}) || !slices.Equal(h.api.removed, []int64{1}) {
+			t.Fatalf("DELETE calls at %v, removed %v", calls, h.api.removed)
+		}
+	})
+}
+
+func TestExitedRunnerReportsUnresolvedRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		wait time.Duration
+	}{
+		{"busy", scaleset.JobStillRunningError, 0},
+		{"other 404", scaleset.NotFoundError, 0},
+		{"permanent", errors.New("invalid configuration"), 0},
+		{"rate limited", &scaleset.RateLimitError{RetryAfter: time.Hour}, ShutdownTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t, 0, 1)
+				var logs bytes.Buffer
+				h.s.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+				var calls int
+				h.s.cfg.API = &cleanupAPI{h.api, func(context.Context, int64) error {
+					calls++
+					return tc.err
+				}}
+				h.scale(t, stats(1))
+				_, sb := h.live(t)
+				h.scale(t, stats(0))
+				sb.exit()
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				start := time.Now()
+				h.s.Shutdown(t.Context())
+				if elapsed := time.Since(start); elapsed != tc.wait || calls != 1 || sb.stopped.Load() {
+					t.Fatalf("wait=%v calls=%d stopped=%t", elapsed, calls, sb.stopped.Load())
+				}
+				if !strings.Contains(logs.String(), "pending=1") || !strings.Contains(logs.String(), tc.err.Error()) {
+					t.Fatalf("unresolved registration missing from logs: %s", &logs)
 				}
 			})
 		})

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -60,24 +63,47 @@ func (s *Scaler) deregister(ctx context.Context, r *runner) error {
 	return nil
 }
 
-// Retire a partial start or a runner that outlived its completed job. The
-// client returns untyped errors for 5xx responses. Back off on such failures,
-// but never stop a sandbox until the registration is known to be gone.
+// A failed start or completed job may still have a live sandbox. Its
+// watcher takes over deregistration on exit or shutdown.
 func (s *Scaler) retire(r *runner) {
-	for delay := time.Second; s.ctx.Err() == nil; delay = min(2*delay, time.Minute) {
+	if s.retryDeregister(s.ctx, r, r.sandbox.Done()) {
+		s.stop(r)
+	}
+}
+
+// The SDK returns untyped errors for exhausted 5xx responses. Retain its
+// final retry decision without changing its policy or parsing response bodies.
+func observeRetry(ctx context.Context, retry *atomic.Bool) context.Context {
+	return scaleset.WithRequestRetry(ctx, func(cfg *scaleset.RetryConfig) {
+		policy := cfg.ShouldRetry
+		if policy == nil {
+			policy = scaleset.DefaultShouldRetry
+		}
+		cfg.ShouldRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+			again, policyErr := policy(ctx, resp, err)
+			retry.Store(again && policyErr == nil)
+			return again, policyErr
+		}
+	})
+}
+
+// Once the sandbox is gone, exit is nil and the same watcher keeps the
+// registration until success, a permanent refusal or the cleanup deadline.
+func (s *Scaler) retryDeregister(ctx context.Context, r *runner, exit <-chan struct{}) bool {
+	for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, time.Minute) {
 		select {
-		case <-r.sandbox.Done():
-			return
+		case <-exit:
+			return false
 		default:
 		}
-		err := s.deregister(s.ctx, r)
+		var retry atomic.Bool
+		err := s.deregister(observeRetry(ctx, &retry), r)
 		if err == nil {
-			s.stop(r)
-			return
+			return true
 		}
 		if errors.Is(err, scaleset.JobStillRunningError) || errors.Is(err, scaleset.ConflictError) ||
-			errors.Is(err, scaleset.BadRequestError) || errors.Is(err, scaleset.UnauthorizedError) {
-			return
+			errors.Is(err, scaleset.BadRequestError) || errors.Is(err, scaleset.UnauthorizedError) || errors.Is(err, scaleset.NotFoundError) {
+			return false
 		}
 		wait := delay
 		if limit, ok := errors.AsType[*scaleset.RateLimitError](err); ok {
@@ -85,15 +111,23 @@ func (s *Scaler) retire(r *runner) {
 			if limit.RetryAfter <= 0 {
 				wait = time.Minute
 			}
+		} else if !retry.Load() && !errors.Is(err, context.DeadlineExceeded) {
+			// A direct RunnerAPI may return a bare HTTP status.
+			status, _, _ := strings.Cut(err.Error(), " ")
+			code, _ := strconv.Atoi(status)
+			if code < 500 || code >= 600 || code == http.StatusNotImplemented {
+				return false
+			}
 		}
 		select {
-		case <-r.sandbox.Done():
-			return
-		case <-s.ctx.Done():
-			return // the shutdown watcher takes over
+		case <-exit:
+			return false
+		case <-ctx.Done():
+			return false
 		case <-time.After(wait):
 		}
 	}
+	return false
 }
 
 // One watcher owns each runner until exit or shutdown. GitHub can refuse
@@ -133,7 +167,7 @@ func (s *Scaler) stop(r *runner) {
 }
 
 func (s *Scaler) removeExited(r *runner) {
-	if err := s.deregister(s.cleanup.ctx, r); err != nil && s.ctx.Err() != nil {
+	if !s.retryDeregister(s.cleanup.ctx, r, nil) {
 		s.cleanup.pending.Add(1)
 	}
 }

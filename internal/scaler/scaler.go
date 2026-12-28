@@ -494,13 +494,13 @@ func (s *Scaler) watch(r *runner) {
 
 	s.reconcile(s.ctx)
 
-	s.removeExited(r)
 	attrs := []any{slog.String("runner", r.name), slog.Any("exit", r.sandbox.Err())}
-	if !early {
+	if early {
+		s.cfg.Logger.Warn("Runner sandbox exited before it ran a job", attrs...)
+	} else {
 		s.cfg.Logger.Info("Runner sandbox exited", attrs...)
-		return
 	}
-	s.cfg.Logger.Warn("Runner sandbox exited before it ran a job", attrs...)
+	s.removeExited(r)
 }
 
 // Stats returns a snapshot for metrics.
