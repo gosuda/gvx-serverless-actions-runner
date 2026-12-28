@@ -480,6 +480,56 @@ func TestSecretCreateReplyLost(t *testing.T) {
 	}
 }
 
+// The name can briefly belong to another creator while our POST is still
+// in flight. Neither a foreign object nor the first 404 resolves that POST.
+func TestSecretCreateObservesTransientReplacement(t *testing.T) {
+	for _, outcome := range []string{"ours after replacement", "foreign", "unmarked", "probe denied"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				own := &startupAPI{t: t, loseSecretReply: true, visibleAt: start.Add(5 * time.Second)}
+				foreign := &startupAPI{t: t, attempt: "another-attempt", replaceSecret: outcome == "unmarked"}
+				l := testKube(t, func(r *http.Request) *http.Response {
+					elapsed := time.Since(start)
+					if elapsed >= 3*time.Second && (outcome != "ours after replacement" || elapsed < 4*time.Second) {
+						if r.Method != http.MethodPatch || r.URL.Query().Get("dryRun") != "All" {
+							t.Error("mutating a foreign Secret")
+							return kubeReply(400, "")
+						}
+						if outcome == "probe denied" {
+							return kubeReply(403, "")
+						}
+						return foreign.respond(r)
+					}
+					return own.respond(r)
+				})
+				h, err := l.Start(t.Context(), "runner", "")
+				if h == nil || err == nil {
+					t.Fatal("missing uncertain-create handle")
+				}
+				advanceStartup(3 * time.Second)
+				checkStartupDone(t, h, false)
+				if outcome == "ours after replacement" {
+					advanceStartup(2 * pollInterval)
+					checkStartupDone(t, h, true)
+					if !own.secretGone {
+						t.Error("missed late Secret")
+					}
+				} else {
+					advanceStartup(createObservationWindow - 4*time.Second)
+					checkStartupDone(t, h, false)
+					advanceStartup(2 * time.Minute)
+					checkStartupDone(t, h, outcome != "probe denied")
+				}
+				l.Close()
+				if foreign.secretDeletes != 0 || own.podCreates != 0 {
+					t.Error("foreign delete or unexpected Pod creation")
+				}
+			})
+		})
+	}
+}
+
 type delayedRemovalAPI struct{ recoveryAPI }
 
 func (a *delayedRemovalAPI) RemoveRunner(context.Context, int64) error {
@@ -514,8 +564,8 @@ func TestSecretOwnerFailureHoldsOnlySlot(t *testing.T) {
 			if i == 0 {
 				synctest.Wait()
 				a.mu.Lock()
-				if a.podDeletes != 0 || a.secretDeletes != 0 || api.removals.Load() != 1 {
-					t.Error("cleanup bypassed failed deregistration")
+				if a.podDeletes != 0 || !a.secretGone || api.removals.Load() != 1 {
+					t.Error("expected only the Secret removed while deregistration retries")
 				}
 				a.mu.Unlock()
 			}
@@ -551,8 +601,8 @@ func TestOwnerFailureWaitsForStopOrNaturalExit(t *testing.T) {
 		}
 		// The scaler may withhold Stop while the runner owns a job.
 		advanceStartup(15 * time.Minute)
-		if a.podDeletes != 0 || a.secretDeletes != 0 {
-			t.Error("interrupted a running job before Stop")
+		if a.podDeletes != 0 || !a.secretGone {
+			t.Error("expected the running job to survive Secret cleanup")
 		}
 		checkStartupDone(t, h, false)
 		a.confirmPodDeletion()
@@ -620,5 +670,54 @@ func TestRecoveredPendingPodUsesOriginalAge(t *testing.T) {
 		checkStartupDone(t, handles[0], false)
 		a.confirmPodDeletion()
 		checkStartupDone(t, handles[0], true)
+	})
+}
+
+func TestStartupTimeoutRequiresVersionAndHonorsPermanentErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, version string
+		wantDeletes   int
+	}{
+		{"unversioned", "", 0},
+		{"forbidden", "2", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var deletes int
+				l := testKube(t, func(r *http.Request) *http.Response {
+					if r.Method == http.MethodDelete {
+						deletes++
+						return kubeReply(403, "")
+					}
+					return kubeReply(200, fmt.Sprintf(`{"metadata":{"uid":"p1","resourceVersion":%q},"status":{"phase":"Pending"}}`, tc.version))
+				})
+				l.kopts.StartupTimeout = time.Second
+				h := l.trackPod(l.ctx, "runner", "p1")
+				advanceStartup(time.Minute)
+				l.Close()
+				if deletes != tc.wantDeletes {
+					t.Errorf("DELETEs = %d, want %d", deletes, tc.wantDeletes)
+				}
+				checkStartupDone(t, h, false)
+			})
+		})
+	}
+}
+
+func TestSecretRemovalFailureNeverReportsExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &startupAPI{t: t, phase: "Pending", patchFailures: 100, secretDeleteFailures: 100, secretErr: rand.Text()}
+		l := a.launcher()
+		h, err := l.Start(t.Context(), "runner", a.secretErr)
+		if h == nil || err == nil {
+			t.Fatal("expected a partial start")
+		}
+		h.Stop()
+		a.confirmPodDeletion()
+		l.Close()
+		if a.secretDeletes < 2 || a.secretGone || strings.Contains(a.log.String(), a.secretErr) {
+			t.Error("unconfirmed Secret removal was not retried safely")
+		}
+		checkStartupDone(t, h, false)
 	})
 }

@@ -82,6 +82,7 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 	startup := podStartup{created: h.created}
 	var requested, deleting bool
 	var missingSince time.Time
+	var rejectedVersion string
 	log := l.logger.With(slog.String("pod", h.name))
 	for {
 		select {
@@ -150,10 +151,16 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 				log.Warn("Cannot verify pending Pod resourceVersion")
 				continue
 			}
+			if version == rejectedVersion {
+				continue
+			}
 		}
 		gone, err := l.api.deletePod(ctx, l.kopts.Namespace, h.name, h.uid, version, int64(l.opts.StopTimeout/time.Second))
 		if err != nil {
 			log.Warn("Delete runner Pod failed", slog.Any("error", err))
+			if version != "" && !retryable(err) {
+				rejectedVersion = version
+			}
 			requested = requested && retryable(err)
 			continue
 		}

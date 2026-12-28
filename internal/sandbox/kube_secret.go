@@ -46,16 +46,20 @@ func (l *KubeLauncher) setSecretOwner(ctx context.Context, secret jitSecret, pod
 // hold a job, so let the scaler authorize Stop after deregistration.
 func (l *KubeLauncher) rollback(secret jitSecret, pod *kubeHandle, cause error) (*kubeHandle, error) {
 	h := &kubeHandle{name: secret.name, done: make(chan struct{}), stop: make(chan struct{}), err: cause}
-	l.wg.Go(func() {
-		if pod != nil {
+	if pod != nil {
+		l.wg.Go(func() {
 			select {
 			case <-h.stop:
 				pod.Stop()
-			case <-pod.Done(): // Natural exit also permits Secret cleanup.
+			case <-pod.Done():
 			case <-l.ctx.Done():
-				return
 			}
-		}
+		})
+	}
+	// The single-use Secret only populates the environment at container
+	// startup (restartPolicy Never). Roll it back immediately, even during
+	// a slow deregistration, without interrupting a job already in progress.
+	l.wg.Go(func() {
 		var firstMissing time.Time
 		for {
 			err := retryKube(l.ctx, func() error { return l.api.deleteSecret(l.ctx, l.kopts.Namespace, &secret) })
@@ -94,7 +98,11 @@ func (k *kubeAPI) testSecret(ctx context.Context, ns, name, key, value string) (
 	if err != nil {
 		return objectMeta{}, err
 	}
-	return secretMetadata(body, name)
+	m, err := secretMetadata(body, name)
+	if err == nil && m.Name != name {
+		return objectMeta{}, errors.New("cannot verify JIT Secret name")
+	}
+	return m, err
 }
 
 // Repeat UID-guarded DELETE until 404. A successful request can leave the
@@ -130,7 +138,7 @@ func (k *kubeAPI) checkReplacement(ctx context.Context, ns string, secret jitSec
 		return err
 	}
 	marker := m.Annotations[annotationAttempt]
-	if (secret.uid != "" && m.UID != secret.uid) || (secret.uid == "" && marker != "" && marker != secret.attempt) {
+	if (secret.uid != "" && m.UID != secret.uid) || (secret.uid == "" && secret.attempt != "" && marker != secret.attempt) {
 		return errNotFound
 	}
 	return conflict
