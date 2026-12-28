@@ -268,10 +268,8 @@ func (s *Scaler) drain(r *runner) {
 		case <-s.ctx.Done():
 		case <-sb.Done():
 		case <-time.After(s.cfg.DrainTimeout):
-			if s.deregister(s.cleanup.ctx, r) == nil {
-				s.cfg.Logger.Warn("Runner did not exit after its job, stopping it", slog.String("runner", r.name))
-				s.stop(r)
-			}
+			s.cfg.Logger.Warn("Runner did not exit after its job", slog.String("runner", r.name))
+			s.retire(r)
 		}
 	})
 }
@@ -422,13 +420,14 @@ func (s *Scaler) startRunner(ctx context.Context, r *runner) bool {
 		switch {
 		case err != nil:
 			r.phase = phaseDraining
+			s.wg.Go(func() { s.retire(r) })
 		case r.phase == phaseDraining:
 			// The job finished while the backend was still returning the handle.
 			s.drain(r)
 		case r.phase == phaseStarting:
 			r.phase = phaseIdle
 		}
-		s.wg.Go(func() { s.watch(r, err != nil) })
+		s.wg.Go(func() { s.watch(r) })
 	}
 	if err != nil {
 		s.failed++
@@ -481,10 +480,7 @@ func (s *Scaler) recordFailureLocked(noHandle bool) {
 
 // watch forgets a runner when its sandbox exits and backs off when runners keep dying
 // before they take a job.
-func (s *Scaler) watch(r *runner, partial bool) {
-	if partial && s.deregister(s.cleanup.ctx, r) == nil {
-		s.stop(r)
-	}
+func (s *Scaler) watch(r *runner) {
 	if !s.awaitExit(r) {
 		return
 	}

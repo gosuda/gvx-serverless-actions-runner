@@ -50,13 +50,50 @@ func (s *Scaler) deregister(ctx context.Context, r *runner) error {
 		return err
 	}
 	err := s.cfg.API.RemoveRunner(ctx, r.id)
-	if err != nil && !errors.Is(err, scaleset.RunnerNotFoundError) {
+	missing := errors.Is(err, scaleset.RunnerNotFoundError) || errors.Is(err, scaleset.NotFoundError)
+	if err != nil && (!missing || errors.Is(err, scaleset.JobStillRunningError)) {
 		s.cfg.Logger.Warn("Deregister runner failed", slog.String("runner", r.name), slog.Int64("runnerId", r.id), slog.Any("error", err))
 		return err
 	}
 	r.removed = true
 	s.cfg.Logger.Info("Runner deregistered", slog.String("runner", r.name), slog.Int64("runnerId", r.id))
 	return nil
+}
+
+// Retire a partial start or a runner that outlived its completed job. The
+// client returns untyped errors for 5xx responses. Back off on such failures,
+// but never stop a sandbox until the registration is known to be gone.
+func (s *Scaler) retire(r *runner) {
+	for delay := time.Second; s.ctx.Err() == nil; delay = min(2*delay, time.Minute) {
+		select {
+		case <-r.sandbox.Done():
+			return
+		default:
+		}
+		err := s.deregister(s.ctx, r)
+		if err == nil {
+			s.stop(r)
+			return
+		}
+		if errors.Is(err, scaleset.JobStillRunningError) || errors.Is(err, scaleset.ConflictError) ||
+			errors.Is(err, scaleset.BadRequestError) || errors.Is(err, scaleset.UnauthorizedError) {
+			return
+		}
+		wait := delay
+		if limit, ok := errors.AsType[*scaleset.RateLimitError](err); ok {
+			wait = max(wait, limit.RetryAfter)
+			if limit.RetryAfter <= 0 {
+				wait = time.Minute
+			}
+		}
+		select {
+		case <-r.sandbox.Done():
+			return
+		case <-s.ctx.Done():
+			return // the shutdown watcher takes over
+		case <-time.After(wait):
+		}
+	}
 }
 
 // One watcher owns each runner until exit or shutdown. GitHub can refuse

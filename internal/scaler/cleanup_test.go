@@ -3,6 +3,7 @@ package scaler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync/atomic"
@@ -169,4 +170,131 @@ func TestRecoveredSlotsRefillOncePerConfirmedExit(t *testing.T) {
 			t.Fatalf("after all exits: %+v", st)
 		}
 	})
+}
+
+func TestDrainingRetriesDeregistrationBeforeStopping(t *testing.T) {
+	for _, cause := range []string{"job completed", "partial start"} {
+		t.Run(cause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t, 1, 1)
+				var calls atomic.Int32
+				h.s.cfg.API = &cleanupAPI{h.api, func(ctx context.Context, id int64) error {
+					if id == 1 && calls.Add(1) == 1 {
+						return errors.New("503 Service Unavailable")
+					}
+					return h.api.RemoveRunner(ctx, id)
+				}}
+				sb := newFakeSandbox()
+				if cause == "partial start" {
+					h.failFirstStart(sb)
+				}
+				h.scale(t, stats(0))
+				if cause == "job completed" {
+					name, live := h.live(t)
+					sb = live
+					msg := stats(0)
+					msg.JobCompletedMessages = []*scaleset.JobCompleted{{RunnerName: name}}
+					h.scale(t, msg)
+					time.Sleep(h.s.cfg.DrainTimeout)
+				}
+				synctest.Wait()
+				if calls.Load() != 1 || sb.stopped.Load() {
+					t.Fatal("stopped without deregistering or retried without backoff")
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if got := h.s.Stats(); calls.Load() != 2 || !sb.stopped.Load() || h.api.nextID != 2 || got.Draining != 0 || got.Idle != 1 {
+					t.Fatalf("calls=%d stopped=%t JIT=%d stats=%+v", calls.Load(), sb.stopped.Load(), h.api.nextID, got)
+				}
+				if !slices.Equal(h.api.removed, []int64{1}) {
+					t.Fatalf("successful removals = %v", h.api.removed)
+				}
+			})
+		})
+	}
+}
+
+func TestRetirementBackoffAndMissingRunner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, 1, 1)
+		sb := &delayedSandbox{newFakeSandbox()}
+		h.failFirstStart(sb)
+		var calls []time.Duration
+		start := time.Now()
+		h.s.cfg.API = &cleanupAPI{h.api, func(ctx context.Context, id int64) error {
+			if id != 1 {
+				return h.api.RemoveRunner(ctx, id)
+			}
+			calls = append(calls, time.Since(start))
+			if len(calls) < 3 {
+				return errors.New("503 Service Unavailable")
+			}
+			return scaleset.NotFoundError
+		}}
+		h.scale(t, stats(0))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		want := []time.Duration{0, time.Second, 3 * time.Second}
+		if !slices.Equal(calls, want) || !sb.stopped.Load() || h.api.nextID != 1 {
+			t.Fatalf("removals at %v, stopped=%t, JIT=%d", calls, sb.stopped.Load(), h.api.nextID)
+		}
+		sb.exit()
+		synctest.Wait()
+		if h.api.nextID != 2 || !slices.Equal(calls, want) {
+			t.Fatalf("after exit: removals at %v, JIT=%d", calls, h.api.nextID)
+		}
+	})
+}
+
+func TestBusyRefusalDoesNotStopPartialSandbox(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, 1, 1)
+		sb := newFakeSandbox()
+		h.failFirstStart(sb)
+		var calls atomic.Int32
+		h.s.cfg.API = &cleanupAPI{h.api, func(context.Context, int64) error {
+			calls.Add(1)
+			return scaleset.JobStillRunningError
+		}}
+		h.scale(t, stats(0))
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if calls.Load() != 1 || sb.stopped.Load() || h.api.nextID != 1 {
+			t.Fatalf("calls=%d stopped=%t JIT=%d", calls.Load(), sb.stopped.Load(), h.api.nextID)
+		}
+		h.s.Shutdown(t.Context())
+		if sb.stopped.Load() {
+			t.Fatal("shutdown overrode a busy refusal")
+		}
+	})
+}
+
+func TestShutdownTakesOverRetirement(t *testing.T) {
+	for _, state := range []string{"backoff", "in flight"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t, 1, 1)
+				sb := newFakeSandbox()
+				h.failFirstStart(sb)
+				var calls atomic.Int32
+				h.s.cfg.API = &cleanupAPI{h.api, func(ctx context.Context, id int64) error {
+					if calls.Add(1) == 1 {
+						if state == "backoff" {
+							return errors.New("503 Service Unavailable")
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					return h.api.RemoveRunner(ctx, id)
+				}}
+				h.scale(t, stats(0))
+				synctest.Wait()
+				start := time.Now()
+				h.s.Shutdown(context.Background())
+				if time.Since(start) != 0 || !sb.stopped.Load() || calls.Load() != 2 || !slices.Equal(h.api.removed, []int64{1}) || h.api.nextID != 1 {
+					t.Fatalf("shutdown took %v, stopped=%t calls=%d removed=%v JIT=%d", time.Since(start), sb.stopped.Load(), calls.Load(), h.api.removed, h.api.nextID)
+				}
+			})
+		})
+	}
 }
