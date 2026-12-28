@@ -92,6 +92,7 @@ type Scaler struct {
 	mu            sync.Mutex
 	runners       map[string]*runner
 	desired       int
+	demandVersion uint64
 	reconciling   chan struct{}
 	pending       bool
 	retryCancel   context.CancelFunc
@@ -143,8 +144,23 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		return err
 	}
 
-	// Acquire first so GitHub assigns the jobs to this scale set quickly. A failure makes
-	// the listener redeliver the message; acquiring twice is a no-op.
+	// Exits and retry timers can run while AcquireJobs is waiting. Apply
+	// decreases immediately, but only grow after a successful acquisition.
+	var target int
+	var pendingVersion uint64
+	if msg.Statistics != nil {
+		target = min(s.cfg.MaxRunners, s.cfg.MinRunners+msg.Statistics.TotalAssignedJobs)
+		s.mu.Lock()
+		s.demandVersion++
+		if len(msg.JobAvailableMessages) == 0 || target <= s.desired {
+			s.desired = target
+		} else {
+			pendingVersion = s.demandVersion
+		}
+		s.mu.Unlock()
+	}
+
+	// A failure makes the listener redeliver the message. Acquiring twice is a no-op.
 	if len(msg.JobAvailableMessages) > 0 {
 		ids := make([]int64, 0, len(msg.JobAvailableMessages))
 		for _, j := range msg.JobAvailableMessages {
@@ -155,10 +171,18 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		}
 		s.cfg.Logger.Info("Acquired jobs", slog.Int("count", len(ids)))
 	}
-	// Publish demand before transitions that may race a sandbox exit.
-	if msg.Statistics != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if pendingVersion != 0 {
 		s.mu.Lock()
-		s.desired = min(s.cfg.MaxRunners, s.cfg.MinRunners+msg.Statistics.TotalAssignedJobs)
+		// A newer statistics message supersedes an in-flight increase.
+		if pendingVersion == s.demandVersion {
+			s.desired = target
+		}
 		s.mu.Unlock()
 	}
 	for _, j := range msg.JobStartedMessages {
