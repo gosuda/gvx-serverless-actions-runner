@@ -226,6 +226,11 @@ Run `gvx-actions-runner -h` for the `--kube-*` flags of the Kubernetes backend.
 | `gvx_runner_start_failures_total` | counter | JIT or sandbox start failures |
 | `gvx_runner_jobs_started_total` | counter | Jobs started |
 | `gvx_runner_jobs_completed_total{result}` | counter | Jobs completed, by result |
+| `gvx_runner_job_queue_wait_seconds` | summary | Seconds from queue entry to runner assignment, exposed as `_sum` and `_count` |
+
+The controller keeps the most recent 8,192 start and completion events in memory for up to one hour. Within that window, it counts each event once per runner request ID, even across listener reconnects. Events without a request ID count on every delivery.
+
+A job start contributes a wait sample only when both `queueTime` and `runnerAssignTime` are present and assignment occurs at or after queue entry.
 
 ## Inside a job
 

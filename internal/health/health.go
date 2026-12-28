@@ -89,4 +89,6 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 	for _, k := range results {
 		fmt.Fprintf(w, "gvx_runner_jobs_completed_total{result=%q} %d\n", k, st.JobsCompleted[k])
 	}
+	fmt.Fprint(w, "# HELP gvx_runner_job_queue_wait_seconds Seconds from queue entry to runner assignment.\n# TYPE gvx_runner_job_queue_wait_seconds summary\n")
+	fmt.Fprintf(w, "gvx_runner_job_queue_wait_seconds_sum %g\ngvx_runner_job_queue_wait_seconds_count %d\n", st.JobQueueWaitSecondsSum, st.JobQueueWaitCount)
 }
