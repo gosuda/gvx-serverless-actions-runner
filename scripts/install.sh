@@ -136,7 +136,10 @@ asset=rungvx-$RUNGVX_VERSION-linux-$ARCH
 fetch_binary "https://github.com/gfire-sigs/gvx/releases/download/$RUNGVX_VERSION" \
   "$asset.tar.gz" "$asset/rungvx" "$TMP/rungvx"
 if [ -n "$BINARY" ]; then
-  [ -f "$BINARY" ] && [ -s "$BINARY" ] || { echo "Invalid binary: $BINARY" >&2; exit 1; }
+  if [ ! -f "$BINARY" ] || [ ! -s "$BINARY" ]; then
+    echo "Invalid binary: $BINARY" >&2
+    exit 1
+  fi
 else
   echo "Preparing gvx-actions-runner $VERSION"
   BINARY=$TMP/gvx-actions-runner
@@ -154,8 +157,10 @@ else
   fetch "https://raw.githubusercontent.com/$REPO/$REF/deploy/systemd/gvx-actions-runner@.service" "$UNIT_SRC"
   fetch "https://raw.githubusercontent.com/$REPO/$REF/deploy/systemd/example.env" "$ENV_SRC"
 fi
-grep -q '^\[Service\]' "$UNIT_SRC" && grep -q '^ExecStart=' "$UNIT_SRC" && [ -s "$ENV_SRC" ] ||
-  { echo "Invalid systemd configuration" >&2; exit 1; }
+if ! grep -q '^\[Service\]' "$UNIT_SRC" || ! grep -q '^ExecStart=' "$UNIT_SRC" || [ ! -s "$ENV_SRC" ]; then
+  echo "Invalid systemd configuration" >&2
+  exit 1
+fi
 
 mkdir -p "$PREFIX"
 BIN_STAGE=$(mktemp -d "$PREFIX/.gvx-install.XXXXXX")

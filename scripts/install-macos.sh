@@ -139,7 +139,10 @@ asset=rungvx-$RUNGVX_VERSION-darwin-arm64
 fetch_binary "https://github.com/gfire-sigs/gvx/releases/download/$RUNGVX_VERSION" \
   "$asset.tar.gz" "$asset/rungvx" "$TMP/rungvx"
 if [ -n "$BINARY" ]; then
-  [ -f "$BINARY" ] && [ -s "$BINARY" ] || { echo "Invalid binary: $BINARY" >&2; exit 1; }
+  if [ ! -f "$BINARY" ] || [ ! -s "$BINARY" ]; then
+    echo "Invalid binary: $BINARY" >&2
+    exit 1
+  fi
 else
   echo "Preparing gvx-actions-runner $VERSION"
   BINARY=$TMP/gvx-actions-runner
