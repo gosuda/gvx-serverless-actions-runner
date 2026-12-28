@@ -530,10 +530,13 @@ func TestSecretCreateObservesTransientReplacement(t *testing.T) {
 	}
 }
 
-type delayedRemovalAPI struct{ recoveryAPI }
+type delayedRemovalAPI struct {
+	recoveryAPI
+	unavailable bool
+}
 
 func (a *delayedRemovalAPI) RemoveRunner(context.Context, int64) error {
-	if a.removals.Add(1) == 1 {
+	if a.removals.Add(1) == 1 || a.unavailable {
 		return errors.New("503 Service Unavailable")
 	}
 	return nil
@@ -675,11 +678,12 @@ func TestRecoveredPendingPodUsesOriginalAge(t *testing.T) {
 
 func TestStartupTimeoutRequiresVersionAndHonorsPermanentErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name, version string
-		wantDeletes   int
+		name, version         string
+		response, wantDeletes int
 	}{
-		{"unversioned", "", 0},
-		{"forbidden", "2", 1},
+		{"unversioned", "", 403, 0},
+		{"forbidden", "2", 403, 1},
+		{"still pending after conflict", "2", 409, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -687,7 +691,10 @@ func TestStartupTimeoutRequiresVersionAndHonorsPermanentErrors(t *testing.T) {
 				l := testKube(t, func(r *http.Request) *http.Response {
 					if r.Method == http.MethodDelete {
 						deletes++
-						return kubeReply(403, "")
+						if deletes > 1 {
+							return kubeReply(202, "")
+						}
+						return kubeReply(tc.response, "")
 					}
 					return kubeReply(200, fmt.Sprintf(`{"metadata":{"uid":"p1","resourceVersion":%q},"status":{"phase":"Pending"}}`, tc.version))
 				})
@@ -768,11 +775,20 @@ func TestPodStartupTimeOrigin(t *testing.T) {
 					body, _ := json.Marshal(pod)
 					return kubeReply(200, string(body))
 				})
-				h, err := l.Start(t.Context(), "runner", "")
-				if h == nil || (err != nil) != tc.lost {
+				l.logger = slog.New(slog.NewTextHandler(&a.log, nil))
+				// No Stop authorization arrives while deregistration keeps failing.
+				api := &delayedRemovalAPI{unavailable: true}
+				var h *kubeHandle
+				var startErr error
+				s := scaler.New(t.Context(), scaler.Config{MinRunners: 1, MaxRunners: 1, API: api,
+					Start: func(ctx context.Context, _, jit string) (scaler.Sandbox, error) {
+						h, startErr = l.Start(ctx, "runner", jit)
+						return h, startErr
+					},
+				})
+				if err := s.Scale(t.Context(), &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{}}); err != nil || h == nil || (startErr != nil) != tc.lost {
 					t.Fatal("unexpected launch result")
 				}
-				// No Stop authorization arrives while deregistration is failing.
 				advanceStartup(5*time.Minute - time.Second - time.Since(start))
 				a.mu.Lock()
 				if a.podDeletes != 0 {
@@ -787,7 +803,14 @@ func TestPodStartupTimeOrigin(t *testing.T) {
 				if tc.starts && a.podDeletes != 0 || tc.conflict && a.podDeletes != 1 {
 					t.Error("interrupted a running Pod")
 				}
+				s.Shutdown(t.Context())
 				l.Close()
+				if tc.lost && (api.removals.Load() < 2 || s.Stats().Draining != 1 || api.starts.Load() != 1) {
+					t.Error("failed deregistration did not retain the only slot")
+				}
+				if !tc.noTimestamp && !tc.conflict && !strings.Contains(a.log.String(), "elapsed=5m1s") {
+					t.Error("elapsed time omitted the 25-second POST delay")
+				}
 				checkStartupDone(t, h, false)
 			})
 		})

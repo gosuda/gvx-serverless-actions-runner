@@ -157,10 +157,13 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 		gone, err := l.api.deletePod(ctx, l.kopts.Namespace, h.name, h.uid, version, int64(l.opts.StopTimeout/time.Second))
 		if err != nil {
 			log.Warn("Delete runner Pod failed", slog.Any("error", err))
-			if version != "" && !retryable(err) {
+			// A conflict requires a fresh poll. Other permanent API rejections
+			// should not be repeated against an unchanged Pending Pod.
+			retry := retryable(err)
+			if status, ok := errors.AsType[*kubeError](err); ok && !retry && status.code != http.StatusConflict {
 				rejectedVersion = version
 			}
-			requested = requested && retryable(err)
+			requested = requested && retry
 			continue
 		}
 		if version != "" {
