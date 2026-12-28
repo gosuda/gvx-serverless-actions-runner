@@ -10,10 +10,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
+
+// A timed-out CREATE may still commit after the first 404. Require fresh
+// evidence of absence at least a minute apart before releasing that slot.
+const createObservationWindow = time.Minute
 
 type objectMeta struct {
 	Name              string            `json:"name"`
@@ -61,6 +67,7 @@ func (l *KubeLauncher) observe(ctx context.Context, h *kubeHandle) *kubeHandle {
 func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 	stop := h.stop
 	var requested, deleting bool
+	var missingSince time.Time
 	log := l.logger.With(slog.String("pod", h.name))
 	for {
 		select {
@@ -74,6 +81,14 @@ func (l *KubeLauncher) watch(ctx context.Context, h *kubeHandle) {
 		st, err := l.api.podStatus(ctx, l.kopts.Namespace, h.name)
 		switch {
 		case errors.Is(err, errNotFound):
+			if h.uid == "" {
+				if missingSince.IsZero() {
+					missingSince = time.Now()
+				}
+				if time.Since(missingSince) < createObservationWindow {
+					continue
+				}
+			}
 			close(h.done)
 			return
 		case err != nil:
@@ -208,11 +223,28 @@ func (l *KubeLauncher) Recover(ctx context.Context) ([]*kubeHandle, error) {
 
 func (l *KubeLauncher) recoverPods(ctx context.Context) ([]*kubeHandle, error) {
 	sel := labelName + "=gvx-actions-runner," + labelComponent + "=runner," + labelScaleSet + "=" + labelValue(l.kopts.ScaleSetName)
-	query := url.Values{"labelSelector": {sel}, "limit": {"100"}}
+	limit := 100
+	query := url.Values{"labelSelector": {sel}}
+	// Earlier controllers hashed the untrimmed URL. Accept both spellings
+	// while keeping the repository, runner group and full scale set name bound.
+	owners := map[string]bool{
+		l.owner():                           true,
+		l.ownerFor(l.kopts.RegistrationURL): true,
+		l.ownerFor(strings.Trim(l.kopts.RegistrationURL, "/") + "/"): true,
+	}
 	var pods []podInfo
 	for {
+		query.Set("limit", strconv.Itoa(limit))
 		path := "/api/v1/namespaces/" + l.kopts.Namespace + "/pods?" + query.Encode()
 		body, err := l.api.do(ctx, http.MethodGet, path, nil)
+		if errors.Is(err, errResponseTooLarge) && limit > 1 {
+			// Continue tokens belong to the original query. Start a new
+			// snapshot with smaller pages and discard all partial results.
+			limit /= 2
+			query.Del("continue")
+			pods = nil
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -234,12 +266,15 @@ func (l *KubeLauncher) recoverPods(ctx context.Context) ([]*kubeHandle, error) {
 			owner := m.Annotations[annotationOwner]
 			if m.Namespace != l.kopts.Namespace || labels[labelName] != "gvx-actions-runner" || labels[labelComponent] != "runner" ||
 				labels[labelScaleSet] != labelValue(l.kopts.ScaleSetName) || labels[labelRunner] != m.Name ||
-				owner != "" && owner != l.owner() {
+				owner != "" && !owners[owner] {
 				continue
 			}
 			if m.UID == "" || m.Name == "" {
 				return nil, errors.New("missing runner Pod identity")
 			}
+			// Do not retain potentially large annotations across pages.
+			pod.Metadata.Labels = nil
+			pod.Metadata.Annotations = map[string]string{annotationOwner: owner}
 			pods = append(pods, pod)
 		}
 		if page.Metadata.Continue == "" {

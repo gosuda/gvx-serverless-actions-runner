@@ -100,7 +100,12 @@ func (l *KubeLauncher) Close() {
 
 // A label alone can collide after sanitizing or truncating a scale set name.
 func (l *KubeLauncher) owner() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(l.kopts.RegistrationURL+"\x00"+l.kopts.RunnerGroup+"\x00"+l.kopts.ScaleSetName)))
+	// The scale set SDK trims slashes before parsing its registration URL.
+	return l.ownerFor(strings.Trim(l.kopts.RegistrationURL, "/"))
+}
+
+func (l *KubeLauncher) ownerFor(registrationURL string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(registrationURL+"\x00"+l.kopts.RunnerGroup+"\x00"+l.kopts.ScaleSetName)))
 }
 
 // Start creates the JIT Secret and the runner Pod, then watches the Pod until it ends.
@@ -301,7 +306,10 @@ type kubeAPI struct {
 	client    *http.Client
 }
 
-var errNotFound = errors.New("not found")
+var (
+	errNotFound         = errors.New("not found")
+	errResponseTooLarge = errors.New("Kubernetes response exceeds 4 MiB")
+)
 
 func inClusterAPI() (*kubeAPI, string, error) {
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
@@ -366,12 +374,16 @@ func (k *kubeAPI) send(ctx context.Context, method, path, contentType string, bo
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxResponse = 4 << 20
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, errNotFound
 	}
 	if resp.StatusCode >= 300 {
 		return nil, &kubeError{method: method, path: path, code: resp.StatusCode}
+	}
+	if len(b) > maxResponse {
+		return nil, errResponseTooLarge
 	}
 	return b, err
 }
