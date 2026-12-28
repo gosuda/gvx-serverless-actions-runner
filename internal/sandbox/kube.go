@@ -416,6 +416,7 @@ type podState struct {
 }
 
 type containerStatus struct {
+	Name  string `json:"name"`
 	State struct {
 		Waiting *struct {
 			Reason string `json:"reason"`
@@ -450,6 +451,9 @@ func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, err
 		return podState{}, err
 	}
 	st := podState{metadata: p.Metadata, phase: p.Status.Phase, reason: p.Status.Reason}
+	if st.reason == "" {
+		st.reason = st.phase
+	}
 	if st.phase == "Pending" {
 		for _, condition := range p.Status.Conditions {
 			if condition.Type == "PodScheduled" && condition.Status == "False" && condition.Reason != "" {
@@ -465,14 +469,23 @@ func (k *kubeAPI) podStatus(ctx context.Context, ns, name string) (podState, err
 				}
 			}
 		}
-		if st.reason == "" {
-			st.reason = st.phase
-		}
 		return st, nil
 	}
-	for _, c := range p.Status.ContainerStatuses {
-		if t := c.State.Terminated; t != nil {
-			st.reason = fmt.Sprintf("%s (exit %d)", t.Reason, t.ExitCode)
+	// A failed init container can prevent the runner from starting at all.
+	for i, statuses := range [][]containerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for _, c := range statuses {
+			t := c.State.Terminated
+			if t == nil || i == 0 && t.ExitCode == 0 {
+				continue
+			}
+			if t.Reason != "" {
+				st.reason = t.Reason
+			}
+			st.reason = fmt.Sprintf("%s (exit %d)", st.reason, t.ExitCode)
+			if i == 0 && c.Name != "" {
+				st.reason = c.Name + ": " + st.reason
+			}
+			return st, nil
 		}
 	}
 	return st, nil

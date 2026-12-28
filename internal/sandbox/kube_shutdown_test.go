@@ -217,131 +217,171 @@ func (a *busyStartupAPI) RemoveRunner(context.Context, int64) error {
 }
 
 func TestRestartAfterFailedSecretOwnerAndBusyRunner(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		a := &startupAPI{t: t, phase: "Running", patchFailures: 3, keepSecret: true}
-		var pod podInfo
-		transport := func(r *http.Request) *http.Response {
-			switch {
-			case strings.HasSuffix(r.URL.Path, "/replacement"):
-				if r.Method == http.MethodDelete {
-					return kubeReply(404, "")
+	for _, phase := range []string{"Running", "Succeeded", "Failed"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := &startupAPI{t: t, phase: "Running", patchFailures: 3, keepSecret: true}
+				var pod podInfo
+				transport := func(r *http.Request) *http.Response {
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/replacement"):
+						if r.Method == http.MethodDelete {
+							return kubeReply(404, "")
+						}
+						return kubeReply(200, runningPod)
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pods"):
+						if json.NewDecoder(r.Body).Decode(&pod) != nil {
+							t.Error("could not decode Pod")
+						}
+						pod.Metadata.Namespace = "ns"
+						pod.Metadata.UID = "p1"
+						pod.Status.Phase = "Running"
+						a.attempt = pod.Metadata.Annotations[annotationAttempt]
+						a.secretOwner = pod.Metadata.Annotations[annotationOwner]
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
+						b, _ := json.Marshal(map[string]any{"items": []podInfo{pod}})
+						return kubeReply(200, string(b))
+					}
+					return a.respond(r)
 				}
-				return kubeReply(200, runningPod)
-			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pods"):
-				if json.NewDecoder(r.Body).Decode(&pod) != nil {
-					t.Error("could not decode Pod")
+				first := testKube(t, transport)
+				api := &busyStartupAPI{}
+				old := scaler.New(t.Context(), scaler.Config{MinRunners: 1, MaxRunners: 1, API: api,
+					Start: func(ctx context.Context, _, jit string) (scaler.Sandbox, error) {
+						return first.Start(ctx, "runner", jit)
+					},
+				})
+				msg := &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{}}
+				if err := old.Scale(t.Context(), msg); err != nil {
+					t.Fatal(err)
 				}
-				pod.Metadata.Namespace = "ns"
-				pod.Metadata.UID = "p1"
-				pod.Status.Phase = "Running"
-				a.attempt = pod.Metadata.Annotations[annotationAttempt]
-				a.secretOwner = pod.Metadata.Annotations[annotationOwner]
-			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
-				b, _ := json.Marshal(map[string]any{"items": []podInfo{pod}})
-				return kubeReply(200, string(b))
-			}
-			return a.respond(r)
-		}
-		first := testKube(t, transport)
-		api := &busyStartupAPI{}
-		old := scaler.New(t.Context(), scaler.Config{MinRunners: 1, MaxRunners: 1, API: api,
-			Start: func(ctx context.Context, _, jit string) (scaler.Sandbox, error) {
-				return first.Start(ctx, "runner", jit)
-			},
+				advanceStartup(time.Minute)
+				old.Shutdown(t.Context())
+				first.Close()
+				if api.removals.Load() == 0 || a.patches != 3 || a.podDeletes != 0 || a.secretGone || a.secretDeletes == 0 {
+					t.Fatal("expected busy runner with unconfirmed Secret deletion")
+				}
+				previous := a.secretDeletes
+				if pod.Metadata.Annotations[annotationSecretUID] != "s1" {
+					t.Error("missing Secret UID on Pod")
+				}
+				pod.Status.Phase = phase
+				a.phase = phase
+				second := testKube(t, transport)
+				handles, err := second.Recover(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var existing []scaler.Sandbox
+				for _, h := range handles {
+					existing = append(existing, h)
+				}
+				restarted := &recoveryAPI{}
+				current := scaler.New(t.Context(), scaler.Config{MinRunners: 1, MaxRunners: 1, API: restarted, Existing: existing,
+					Start: func(ctx context.Context, _, _ string) (scaler.Sandbox, error) {
+						return second.trackPod(second.ctx, "replacement", "pod-1"), nil
+					},
+				})
+				defer current.Shutdown(t.Context())
+				if err := current.Scale(t.Context(), msg); err != nil {
+					t.Fatal(err)
+				}
+				advanceStartup(time.Minute)
+				a.mu.Lock()
+				if a.podDeletes != 0 || restarted.starts.Load() != 0 {
+					t.Error("released the slot before recovered Secret cleanup")
+				}
+				a.phase = "Succeeded"
+				a.mu.Unlock()
+				advanceStartup(2 * pollInterval)
+				a.mu.Lock()
+				if a.secretDeletes <= previous || restarted.starts.Load() != 0 {
+					t.Error("did not retain the slot during recovered Secret cleanup")
+				}
+				a.keepSecret = false
+				a.mu.Unlock()
+				advanceStartup(time.Minute)
+				if !a.secretGone || a.podDeletes != 1 || restarted.starts.Load() != 1 {
+					t.Error("recovery lost the unowned Secret or the runner slot")
+				}
+			})
 		})
-		msg := &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{}}
-		if err := old.Scale(t.Context(), msg); err != nil {
-			t.Fatal(err)
-		}
-		advanceStartup(time.Minute)
-		old.Shutdown(t.Context())
-		first.Close()
-		if api.removals.Load() == 0 || a.patches != 3 || a.podDeletes != 0 || a.secretGone || a.secretDeletes == 0 {
-			t.Fatal("expected busy runner with unconfirmed Secret deletion")
-		}
-		previous := a.secretDeletes
-		second := testKube(t, transport)
-		handles, err := second.Recover(t.Context())
-		if err != nil || len(handles) != 1 {
-			t.Fatal("missing runner after restart")
-		}
-		restarted := &recoveryAPI{}
-		current := scaler.New(t.Context(), scaler.Config{MinRunners: 1, MaxRunners: 1, API: restarted, Existing: []scaler.Sandbox{handles[0]},
-			Start: func(ctx context.Context, _, _ string) (scaler.Sandbox, error) {
-				return second.trackPod(second.ctx, "replacement", "pod-1"), nil
-			},
-		})
-		defer current.Shutdown(t.Context())
-		if err := current.Scale(t.Context(), msg); err != nil {
-			t.Fatal(err)
-		}
-		advanceStartup(time.Minute)
-		a.mu.Lock()
-		if a.podDeletes != 0 || restarted.starts.Load() != 0 {
-			t.Error("interrupted or replaced the busy runner")
-		}
-		a.phase = "Succeeded"
-		a.mu.Unlock()
-		advanceStartup(2 * pollInterval)
-		a.mu.Lock()
-		if a.secretDeletes <= previous || restarted.starts.Load() != 0 {
-			t.Error("did not retain the slot during recovered Secret cleanup")
-		}
-		a.keepSecret = false
-		a.mu.Unlock()
-		advanceStartup(time.Minute)
-		if !a.secretGone || a.podDeletes != 1 || restarted.starts.Load() != 1 {
-			t.Error("recovery lost the unowned Secret or the runner slot")
-		}
-	})
+	}
 }
 
 func TestRestartOnlyReclaimsMatchingSecret(t *testing.T) {
 	for _, tc := range []struct {
-		name                                       string
-		wrongOwner, wrongAttempt, wrongUID, legacy bool
+		name                            string
+		wantSecretDelete, wantPodDelete bool
 	}{
-		{name: "matching"},
-		{name: "different owner", wrongOwner: true},
-		{name: "different attempt", wrongAttempt: true},
-		{name: "recreated with copied annotations", wrongUID: true},
-		{name: "legacy", legacy: true},
+		{"matching", true, true},
+		{"lost Secret UID annotation", true, true},
+		{"interrupted recovery", true, true},
+		{"different owner", false, true},
+		{"different attempt", false, true},
+		{"recreated with copied annotations", false, true},
+		{"no attempt", false, true},
+		{"legacy", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a := &startupAPI{t: t, attempt: "our-attempt"}
 				var pod podInfo
-				l := testKube(t, func(r *http.Request) *http.Response {
+				unavailable := tc.name == "interrupted recovery"
+				transport := func(r *http.Request) *http.Response {
 					if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods") {
 						b, _ := json.Marshal(map[string]any{"items": []podInfo{pod}})
 						return kubeReply(200, string(b))
 					}
-					if tc.wrongUID && r.Method == http.MethodPatch {
-						return kubeReply(200, fmt.Sprintf(`{"metadata":{"name":"runner","uid":"s2","annotations":{%q:%q,%q:%q}}}`, annotationAttempt, a.attempt, annotationOwner, a.secretOwner))
+					if r.Method == http.MethodPatch {
+						if unavailable {
+							return kubeReply(503, "")
+						}
+						if tc.name == "recreated with copied annotations" {
+							return kubeReply(200, fmt.Sprintf(`{"metadata":{"name":"runner","uid":"s2","annotations":{%q:%q,%q:%q}}}`, annotationAttempt, a.attempt, annotationOwner, a.secretOwner))
+						}
 					}
 					return a.respond(r)
-				})
+				}
+				l := testKube(t, transport)
 				pod.Metadata = objectMeta{
 					Name: "runner", UID: "p1", Namespace: "ns", Labels: l.labels("runner"),
 					Annotations: map[string]string{annotationOwner: l.owner(), annotationAttempt: a.attempt, annotationSecretUID: "s1"},
 				}
 				pod.Status.Phase = "Succeeded"
 				a.secretOwner = l.owner()
-				if tc.wrongOwner {
+				switch tc.name {
+				case "different owner":
 					a.secretOwner = "different"
-				}
-				if tc.wrongAttempt {
+				case "different attempt":
 					a.attempt = "different"
-				}
-				if tc.legacy {
+				case "legacy":
 					delete(pod.Metadata.Annotations, annotationOwner)
+				case "no attempt":
+					delete(pod.Metadata.Annotations, annotationAttempt)
+				case "lost Secret UID annotation":
+					delete(pod.Metadata.Annotations, annotationSecretUID)
+				}
+				if unavailable {
+					handles, err := l.Recover(t.Context())
+					if err != nil || len(handles) != 1 {
+						t.Fatal("lost terminal Pod identity")
+					}
+					advanceStartup(time.Minute)
+					l.Close()
+					checkStartupDone(t, handles[0], false)
+					if a.secretDeletes != 0 || a.podDeletes != 0 {
+						t.Fatal("discarded recovery evidence after an API error")
+					}
+					unavailable = false
+					l = testKube(t, transport)
 				}
 				if _, err := l.Recover(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				advanceStartup(time.Minute)
 				l.Close()
-				if a.secretGone != (tc.name == "matching") || (tc.name != "matching" && a.secretDeletes != 0) || (a.podDeletes == 0) != tc.legacy {
+				if a.secretGone != tc.wantSecretDelete || (a.secretDeletes > 0) != tc.wantSecretDelete || (a.podDeletes > 0) != tc.wantPodDelete {
 					t.Errorf("unexpected recovery, Secret DELETEs=%d, Pod DELETEs=%d", a.secretDeletes, a.podDeletes)
 				}
 			})

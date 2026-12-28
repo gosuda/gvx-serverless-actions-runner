@@ -196,7 +196,7 @@ Five minutes is a starting point. Compare startup times with cold and warm cache
 
 If linking a JIT Secret to its Pod fails after retries, the controller starts deleting the Secret while GitHub deregistration proceeds. Running containers already have their environment. The slot stays occupied until Secret removal and Pod exit are confirmed.
 
-A metadata-only dry-run patch checks the attempt ID after a lost Secret creation response. On restart the controller can also recover an unlinked Secret from its Pod's identity and remove it on exit. The controller cannot discover an orphan without a surviving Pod. Unresolved API errors can keep a slot occupied.
+A metadata-only dry-run patch checks the attempt ID after a lost Secret creation response. On restart the controller also checks for unlinked Secrets using the surviving Pod identities. A completed Pod with an outstanding Secret check still holds its slot until cleanup is confirmed. The controller cannot discover an orphan without a surviving Pod. Unresolved API errors can keep a slot occupied.
 
 #### Shutdown and restart
 

@@ -240,11 +240,13 @@ func advanceStartup(d time.Duration) {
 
 func TestPodWaitingReason(t *testing.T) {
 	for name, tt := range map[string]struct{ status, want string }{
-		"scheduler": {`{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable"}]}`, "Unschedulable"},
-		"init":      {`{"phase":"Pending","initContainerStatuses":[{"state":{"waiting":{"reason":"ErrImagePull"}}}],"containerStatuses":[{"state":{"waiting":{"reason":"PodInitializing"}}}]}`, "ErrImagePull"},
-		"image":     {`{"phase":"Pending","containerStatuses":[{"state":{"waiting":{"reason":"ImagePullBackOff"}}}]}`, "ImagePullBackOff"},
-		"fallback":  {`{"phase":"Pending","reason":"SchedulingGated"}`, "SchedulingGated"},
-		"exit":      {`{"phase":"Failed","containerStatuses":[{"state":{"terminated":{"reason":"Error","exitCode":7}}}]}`, "Error (exit 7)"},
+		"scheduler":              {`{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable"}]}`, "Unschedulable"},
+		"init":                   {`{"phase":"Pending","initContainerStatuses":[{"state":{"waiting":{"reason":"ErrImagePull"}}}],"containerStatuses":[{"state":{"waiting":{"reason":"PodInitializing"}}}]}`, "ErrImagePull"},
+		"image":                  {`{"phase":"Pending","containerStatuses":[{"state":{"waiting":{"reason":"ImagePullBackOff"}}}]}`, "ImagePullBackOff"},
+		"fallback":               {`{"phase":"Pending","reason":"SchedulingGated"}`, "SchedulingGated"},
+		"failed init":            {`{"phase":"Failed","initContainerStatuses":[{"name":"cache-owner","state":{"terminated":{"reason":"Error","exitCode":13}}}]}`, "cache-owner: Error (exit 13)"},
+		"exit":                   {`{"phase":"Failed","initContainerStatuses":[{"name":"cache-owner","state":{"terminated":{"reason":"Completed","exitCode":0}}}],"containerStatuses":[{"state":{"terminated":{"reason":"Error","exitCode":7}}}]}`, "Error (exit 7)"},
+		"missing failure reason": {`{"phase":"Failed"}`, "Failed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := &startupAPI{t: t, status: tt.status}
@@ -818,35 +820,42 @@ func TestPodStartupTimeOrigin(t *testing.T) {
 }
 
 func TestPodStartupFailureLogsOnlyStatus(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		marker := rand.Text()
-		a := &startupAPI{t: t, status: fmt.Sprintf(`{"phase":"Failed","message":%q,"containerStatuses":[{"state":{"terminated":{"reason":"Error","exitCode":7,"message":%q}}}]}`, marker, marker)}
-		var logReads int
-		l := testKube(t, func(r *http.Request) *http.Response {
-			if strings.HasSuffix(r.URL.Path, "/log") {
-				logReads++
-				return kubeReply(200, marker)
-			}
-			return a.respond(r)
+	for _, tc := range []struct{ field, name string }{
+		{"containerStatuses", "runner"},
+		{"initContainerStatuses", "cache-owner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				marker := rand.Text()
+				a := &startupAPI{t: t, status: fmt.Sprintf(`{"phase":"Failed","message":%q,%q:[{"name":%q,"state":{"terminated":{"reason":"Error","exitCode":13,"message":%q}}}]}`, marker, tc.field, tc.name, marker)}
+				var logReads int
+				l := testKube(t, func(r *http.Request) *http.Response {
+					if strings.HasSuffix(r.URL.Path, "/log") {
+						logReads++
+						return kubeReply(200, marker)
+					}
+					return a.respond(r)
+				})
+				l.logger = slog.New(slog.NewTextHandler(&a.log, nil))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s := scaler.New(ctx, scaler.Config{MinRunners: 1, MaxRunners: 1, API: &recoveryAPI{}, Logger: l.logger,
+					Start: func(ctx context.Context, _, _ string) (scaler.Sandbox, error) { return l.Start(ctx, "runner", marker) },
+				})
+				if err := s.Scale(ctx, &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{}}); err != nil {
+					t.Fatal(err)
+				}
+				cancel() // prevent a replacement, leave the watch active
+				advanceStartup(pollInterval)
+				s.Shutdown(t.Context())
+				l.Close()
+				if strings.Contains(a.log.String(), marker) {
+					t.Error("controller log included raw Pod output")
+				}
+				if logReads != 0 || !strings.Contains(a.log.String(), "Error (exit 13)") {
+					t.Error("expected only a termination reason and exit code")
+				}
+			})
 		})
-		l.logger = slog.New(slog.NewTextHandler(&a.log, nil))
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		s := scaler.New(ctx, scaler.Config{MinRunners: 1, MaxRunners: 1, API: &recoveryAPI{}, Logger: l.logger,
-			Start: func(ctx context.Context, _, _ string) (scaler.Sandbox, error) { return l.Start(ctx, "runner", marker) },
-		})
-		if err := s.Scale(ctx, &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{}}); err != nil {
-			t.Fatal(err)
-		}
-		cancel() // prevent a replacement, leave the watch active
-		advanceStartup(pollInterval)
-		s.Shutdown(t.Context())
-		l.Close()
-		if strings.Contains(a.log.String(), marker) {
-			t.Error("controller log included raw Pod output")
-		}
-		if logReads != 0 || !strings.Contains(a.log.String(), "Error (exit 7)") {
-			t.Error("expected only a termination reason and exit code")
-		}
-	})
+	}
 }

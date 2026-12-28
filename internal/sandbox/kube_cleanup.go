@@ -269,8 +269,9 @@ func retryable(err error) bool {
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE)
 }
 
-// Recover returns nonterminal Pods from the previous controller. Read all
-// pages before starting any watches so a failed listing can be retried safely.
+// Recover returns occupied slots, including unfinished Secret cleanup for
+// terminal Pods. Read every page before starting work so a failed listing can
+// be retried safely.
 func (l *KubeLauncher) Recover(ctx context.Context) ([]*kubeHandle, error) {
 	for {
 		pods, err := l.recoverPods(ctx)
@@ -368,6 +369,11 @@ func (l *KubeLauncher) recoverPods(ctx context.Context) ([]*kubeHandle, error) {
 		if pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
 			if !legacy {
 				h.done = make(chan struct{})
+				if h.recoveredSecret != nil {
+					// The Pod exited, but its unlinked Secret may still be live.
+					h.stop = make(chan struct{})
+					handles = append(handles, h)
+				}
 				l.wg.Go(func() { l.finishPod(l.ctx, h, m.DeletionTimestamp == nil) })
 			}
 			continue
