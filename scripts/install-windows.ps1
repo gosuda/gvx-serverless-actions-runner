@@ -187,6 +187,20 @@ try {
     $output | Select-Object -First 1
   }
 
+  # Observe the service before taking snapshots that a competing install could change.
+  $displayName = "gvx GitHub Actions runner ($Name)"
+  $existing = Get-Service -Name $Service -ErrorAction SilentlyContinue
+  if ($existing) {
+    if ($existing.DisplayName -match ('^' + [Regex]::Escape($displayName) + ' \[[0-9a-f-]{36}\]$')) {
+      throw "Another installation in progress for $Service"
+    }
+    if ($existing.Status -notin 'Running', 'Stopped') { throw "Cannot update while $Service is $($existing.Status)" }
+    $serviceConfig = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Service'"
+    $oldBin = $serviceConfig.PathName
+    if (-not $oldBin) { throw "Cannot read the command line for $Service" }
+  }
+  $wasRunning = $existing -and $existing.Status -eq 'Running'
+
   $newEnv = -not (Test-Path -LiteralPath $EnvFile)
   if ($newEnv) {
     @(
@@ -216,14 +230,6 @@ try {
     }
   }
 
-  $existing = Get-Service -Name $Service -ErrorAction SilentlyContinue
-  if ($existing) {
-    if ($existing.Status -notin 'Running', 'Stopped') { throw "Cannot update while $Service is $($existing.Status)" }
-    $serviceConfig = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Service'"
-    $oldBin = $serviceConfig.PathName
-    if (-not $oldBin) { throw "Cannot read the command line for $Service" }
-  }
-  $wasRunning = $existing -and $existing.Status -eq 'Running'
   $configureAccess = -not $existing -or $newEnv -or $bin -cne $oldBin
   $oldAcls = @{}
   $aclTargets = [Collections.Generic.List[string]]::new()
@@ -236,6 +242,15 @@ try {
   $creationMarker = $null
   $created = $createdEnv = $pathChanged = $starting = $false
   try {
+    if (-not $existing) {
+      # Reserve the name before touching shared files. A competing installer
+      # can use the same binaries or env even when its other paths differ.
+      # The marker identifies our registration if New-Service itself throws.
+      $creationMarker = "$displayName [$([Guid]::NewGuid())]"
+      New-Service -Name $Service -BinaryPathName $bin -DisplayName $creationMarker `
+        -Description 'Scale-to-zero GitHub Actions runners in gvx sandboxes' -StartupType Disabled | Out-Null
+      $created = $true
+    }
     if ($wasRunning) { Stop-Runner }
     foreach ($file in $files) {
       # Include the current file even when a failed copy leaves it truncated.
@@ -247,14 +262,7 @@ try {
       Copy-Item -LiteralPath (Join-Path $Tmp 'example.env') -Destination $EnvFile
     }
 
-    if (-not $existing) {
-      # New-Service can throw after SCM registration. The initial display
-      # name identifies our service even if creation never returns.
-      $displayName = "gvx GitHub Actions runner ($Name)"
-      $creationMarker = "$displayName [$([Guid]::NewGuid())]"
-      New-Service -Name $Service -BinaryPathName $bin -DisplayName $creationMarker `
-        -Description 'Scale-to-zero GitHub Actions runners in gvx sandboxes' -StartupType Automatic | Out-Null
-      $created = $true
+    if ($created) {
       # A per-service virtual account: no password, no rights beyond the ACLs below.
       Invoke-Sc @('config', $Service, 'obj=', $Account, 'start=', 'delayed-auto')
       Invoke-Sc @('sidtype', $Service, 'unrestricted')
@@ -281,16 +289,10 @@ try {
     function Restore([scriptblock]$Step) {
       try { & $Step } catch { $problems.Add($_.Exception.Message) }
     }
-    if ($creationMarker) {
+    if ($starting) {
       Restore {
-        $registered = Get-Service -Name $Service -ErrorAction SilentlyContinue
-        if ($registered -and $registered.DisplayName -ceq $creationMarker) {
-          if ($starting) { Stop-Runner }
-          Invoke-Sc @('delete', $Service)
-        }
+        if (-not $created -or (Get-Service -Name $Service).DisplayName -ceq $creationMarker) { Stop-Runner }
       }
-    } elseif ($starting) {
-      Restore { Stop-Runner }
     }
     if ($pathChanged) { Restore { Set-ServicePath $oldBin } }
     foreach ($file in $changed) {
@@ -310,12 +312,21 @@ try {
       }
     }
     if ($createdEnv) { Restore { Remove-Item -LiteralPath $EnvFile -Force } }
-    if ($wasRunning) {
+    # Keep our reservation until all file and permission changes have been undone.
+    if ($creationMarker) {
+      Restore {
+        $registered = Get-Service -Name $Service -ErrorAction SilentlyContinue
+        if ($registered -and $registered.DisplayName -ceq $creationMarker) {
+          Invoke-Sc @('delete', $Service)
+        }
+      }
+    }
+    if ($wasRunning -and -not $problems.Count) {
       Restore { if ((Get-Service -Name $Service).Status -ne 'Running') { Start-Runner } }
     }
     if ($problems.Count) {
       $keepBackup = $true
-      Write-Warning "Rollback incomplete. Check backups in $Tmp. $($problems -join ' ')"
+      Write-Warning "Rollback incomplete. Perform manual recovery before starting $Service. Check backups in $Tmp. $($problems -join ' ')"
     }
     throw $failure
   }

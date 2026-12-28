@@ -240,11 +240,15 @@ class Installer(unittest.TestCase):
             result, events = invoke()
             message = result.stderr + events
             if fault == "rollback-file":
-                self.assertNotEqual(result.returncode, 0, message)
+                self.assertEqual(result.returncode, 17, message)
                 backups = list(binary.glob(".gvx-install.*/rungvx.old"))
                 self.assertEqual(len(backups), 1)
                 self.assertEqual(backups[0].read_bytes(), old[0])
                 self.assertIn(str(backups[0]), result.stderr)
+                self.assertNotRegex(events, r"start |bootstrap ", message)
+                self.assertEqual(list((root / "running").iterdir()), [], message)
+                self.assertFalse((root / "loaded").exists(), message)
+                self.assertIn("manual recovery", result.stderr)
                 return
             if fault == "rollback-start":
                 self.assertNotEqual(result.returncode, 0, message)

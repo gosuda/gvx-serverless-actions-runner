@@ -71,11 +71,13 @@ finish() {
     restore "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner" || files_failed=1
     restore "$UNIT_STAGE/unit" "$UNIT" || files_failed=1
     if [ "$created_env" = 1 ]; then rm -f "$ENV_FILE" || files_failed=1; fi
-    systemctl daemon-reload || service_failed=1
-    start_instances || service_failed=1
+    if [ "$files_failed" = 0 ]; then
+      systemctl daemon-reload || service_failed=1
+      start_instances || service_failed=1
+    fi
   fi
   if [ "$files_failed" = 1 ]; then
-    echo "File rollback incomplete" >&2
+    echo "File rollback incomplete. Automatic restart skipped. Perform manual recovery before starting the service." >&2
   else
     rm -rf "$BIN_STAGE" "$UNIT_STAGE"
     if [ "$service_failed" = 1 ]; then

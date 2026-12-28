@@ -3,7 +3,9 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../install-windows.ps1')
-# Substitute only the elevation check and launching a fixture .exe.
+# Keep even a retained rollback backup inside this case's temporary root.
+$source = $source.Replace('[IO.Path]::GetTempPath()', '$root')
+# Bypass elevation and avoid launching a fixture .exe.
 $source = $source -replace '(?s)\$principal = .*?\n}', ''
 $source = $source -replace '& (\(Join-Path [^)]*\)|\$\w+) version', 'Test-Version $1'
 $installer = [scriptblock]::Create($source)
@@ -21,6 +23,7 @@ function Test-Version($path) {
 }
 function sc.exe {
   $mock.events += "sc $($args[0])"
+  if ($args[0] -eq 'config') { $mock.startType = $args[-1] }
   if ($fault -eq 'sc' -and $args[0] -eq 'sidtype') {
     $mock.injected = $true
     $global:LASTEXITCODE = 1
@@ -54,16 +57,28 @@ function Get-Service {
   }
   return $svc
 }
-function New-Service($Name, $BinaryPathName, $DisplayName) {
+function New-Service($Name, $BinaryPathName, $DisplayName, $StartupType) {
   $mock.events += 'create'
+  Assert ($StartupType -eq 'Disabled') 'Started registration before disabling the service'
+  $mock.startType = $StartupType
   $mock.path = $BinaryPathName
   $mock.status = 'Stopped'
   $mock.display = $DisplayName
-  if ($fault -in 'partial', 'concurrent') {
+  if ($fault -in 'partial', 'concurrent', 'shared-bin', 'shared-env') {
     $mock.injected = $true
-    if ($fault -eq 'concurrent') {
+    if ($fault -ne 'partial') {
+      # Another installer wins the name immediately before our registration.
+      $otherBin = if ($fault -eq 'shared-bin') { $install } else { Join-Path $root 'Other bin' }
+      $otherData = if ($fault -eq 'shared-env') { $data } else { Join-Path $root 'Other data' }
+      New-Item -ItemType Directory -Force -Path $otherBin, $otherData | Out-Null
+      $mock.otherFiles = @(
+        (Join-Path $otherBin 'rungvx.exe'), (Join-Path $otherBin 'gvx-actions-runner.exe'),
+        (Join-Path $otherData 'demo.env')
+      )
+      foreach ($file in $mock.otherFiles) { [IO.File]::WriteAllText($file, "other $file") }
+      $mock.path = '"{0}" --env-file "{1}"' -f $mock.otherFiles[1], $mock.otherFiles[2]
       $mock.display = 'gvx GitHub Actions runner (demo)'
-      $mock.status = 'Running'
+      if ($fault -eq 'concurrent') { $mock.status = 'Running' }
     }
     throw 'Service creation failed after registration'
   }
@@ -94,10 +109,13 @@ function Invoke-CimMethod($InputObject, $MethodName, $Arguments) {
 
 function Copy-Item {
   param([Alias('LiteralPath')]$Path, $Destination, [switch]$Force)
+  if ($fault -eq 'rollback-file' -and $mock.injected -and $Destination -eq $live[0]) {
+    throw 'Cannot restore rungvx'
+  }
   Microsoft.PowerShell.Management\Copy-Item -LiteralPath $Path -Destination $Destination -Force:$Force
   if ($Destination -in $live) {
     $mock.events += "write $(Split-Path -Leaf $Destination)"
-    if ($fault -eq 'replace' -and $Destination -eq $live[1] -and -not $mock.injected) {
+    if ($fault -in 'replace', 'rollback-file' -and $Destination -eq $live[1] -and -not $mock.injected) {
       $mock.injected = $true
       throw 'Copy failed after writing'
     }
@@ -120,6 +138,7 @@ function Invoke-WebRequest([string]$Uri, $OutFile, [switch]$UseBasicParsing) {
     try { $stream.Write([Text.Encoding]::ASCII.GetBytes('new'), 0, 3) } finally { $stream.Dispose() }
     if ($runner -and $fault -eq 'path') { $null = $zip.CreateEntry('../bad') }
     if ($runner -and $fault -eq 'duplicate') { $null = $zip.CreateEntry($member) }
+    if (-not $runner -and $fault -eq 'case-duplicate') { $null = $zip.CreateEntry($member.ToUpperInvariant()) }
   } finally { $zip.Dispose() }
   $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $OutFile).Hash
   if ($runner -and $fault -eq 'checksum') { $hash = '0' * 64 }
@@ -138,6 +157,7 @@ function Test-Install($arch, $initial, $fault) {
   $params = @{ Name = 'demo'; InstallDir = $install; DataDir = $data }
   if ($fault -ne 'fresh') { $params.Version = 'v2'; $params.RungvxVersion = 'v1' }
   $mock = @{ status = $initial; path = 'previous path'; events = @(); acls = @{} }
+  if ($fault -eq 'in-progress') { $mock.display = "gvx GitHub Actions runner (demo) [$([Guid]::NewGuid())]" }
   $mock.acls[$config] = 'original inherited permissions'
   $custom = "# custom`r`nGVX_RUNNER_NAME=demo  `r`n# no trailing newline"
   try {
@@ -148,16 +168,35 @@ function Test-Install($arch, $initial, $fault) {
       $before = (Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash
     }
     $errorMessage = $null
-    try { & $installer @params *> $null } catch { $errorMessage = $_.Exception.Message }
-    if ($fault -in 'sc', 'partial', 'concurrent') {
+    try { & $installer @params -WarningVariable warnings *> $null } catch { $errorMessage = $_.Exception.Message }
+    if ($fault -eq 'rollback-file') {
+      Assert ($errorMessage -eq 'Copy failed after writing') 'Lost the original install error'
+      Assert ($mock.status -eq 'Stopped' -and $mock.events -notcontains 'start') 'Started mixed binaries'
+      $backup = @(Get-ChildItem -LiteralPath $root -Recurse -Filter 'rungvx.exe.old')
+      Assert ($backup.Count -eq 1) 'Missing backup'
+      Assert ((Get-FileHash -LiteralPath $backup[0].FullName).Hash -eq $before[0]) 'Wrong backup'
+      Assert ((Get-FileHash -LiteralPath $live[1]).Hash -eq $before[1]) 'Did not restore controller'
+      $warning = $warnings -join ' '
+      Assert ($warning.Contains($backup[0].DirectoryName) -and $warning -match 'manual recovery') 'Missing recovery advice'
+      Write-Host "PASS $case"
+      return
+    }
+    if ($fault -in 'sc', 'partial', 'concurrent', 'shared-bin', 'shared-env') {
       Assert ($errorMessage -and $mock.injected) 'No service configuration failure'
-      if ($fault -eq 'concurrent') {
-        Assert ($mock.status -eq 'Running' -and $mock.display -eq 'gvx GitHub Actions runner (demo)') 'Touched another service'
-        Assert (-not ($mock.events -match '^(sc |start|stop|acl)')) 'Changed a concurrent installation'
+      if ($mock.otherFiles) {
+        $state = if ($fault -eq 'concurrent') { 'Running' } else { 'Stopped' }
+        Assert ($mock.status -eq $state -and $mock.display -eq 'gvx GitHub Actions runner (demo)') 'Touched another service'
+        foreach ($file in $mock.otherFiles) {
+          Assert (Test-Path -LiteralPath $file) "Removed another installer's $file"
+          Assert ([IO.File]::ReadAllText($file) -eq "other $file") "Overwrote another installer's $file"
+        }
+        Assert (-not ($mock.events -match '^(sc |start|stop|acl|write)')) 'Changed a concurrent installation'
       } else {
         Assert ($mock.status -eq 'Absent') 'Failed first install left a service'
       }
-      foreach ($file in ($live + $config)) { Assert (-not (Test-Path -LiteralPath $file)) 'Left a new file' }
+      foreach ($file in ($live + $config)) {
+        if ($file -notin $mock.otherFiles) { Assert (-not (Test-Path -LiteralPath $file)) 'Left a new file' }
+      }
       if ($fault -eq 'partial') {
         $fault = 'retry'
         $mock.events = @()
@@ -190,6 +229,7 @@ function Test-Install($arch, $initial, $fault) {
       Assert (-not $errorMessage) $errorMessage
       Assert ($mock.events -contains 'fetch RUNGVX_VERSION') 'No pinned release lookup'
       Assert ($mock.status -eq 'Stopped') 'New service should wait for credentials'
+      Assert ($mock.startType -eq 'delayed-auto') 'New service startup was not configured'
       Assert ($mock.display -eq 'gvx GitHub Actions runner (demo)') 'Wrong service display name'
       $restricted = '/inheritance:r|/grant:r|*S-1-5-32-544:F|*S-1-5-18:F|NT SERVICE\gvx-actions-runner-demo:R'
       Assert ($mock.acls[$config] -eq $restricted) 'New env permissions were not restricted'
@@ -210,6 +250,8 @@ function Test-Install($arch, $initial, $fault) {
         $expected = @{
           download = 'Download failed'; checksum = 'Checksum mismatch'; path = 'Invalid ZIP path'
           layout = 'Missing or empty ZIP entry'; duplicate = 'Duplicate ZIP entry'; sums = 'Expected one checksum'
+          'case-duplicate' = 'Duplicate ZIP entry'
+          'in-progress' = 'installation in progress'
         }
         Assert ($errorMessage -match $expected[$fault]) $errorMessage
         Assert (-not ($mock.events -match '^(stop|start|write|configure|sc)')) 'Changed live installation before validation'
@@ -231,13 +273,17 @@ function Test-Install($arch, $initial, $fault) {
 $originalArch = $env:PROCESSOR_ARCHITECTURE
 try {
   foreach ($arch in 'AMD64', 'ARM64') {
-    foreach ($fault in 'download', 'checksum', 'path', 'layout', 'duplicate', 'replace', 'config', 'restart', 'cache-acl', 'update', 'sums') {
+    foreach ($fault in 'download', 'checksum', 'path', 'layout', 'duplicate', 'case-duplicate', 'replace', 'config', 'restart', 'cache-acl', 'update', 'sums') {
       Test-Install $arch Running $fault
     }
     Test-Install $arch Stopped replace
     Test-Install $arch Stopped update
+    Test-Install $arch Stopped in-progress
+    Test-Install $arch Running rollback-file
     Test-Install $arch Absent partial
     Test-Install $arch Absent concurrent
+    Test-Install $arch Absent shared-bin
+    Test-Install $arch Absent shared-env
     Test-Install $arch Absent sc
     Test-Install $arch Absent fresh
   }

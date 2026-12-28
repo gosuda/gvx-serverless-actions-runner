@@ -68,7 +68,7 @@ finish() {
     restore "$BIN_STAGE/gvx-actions-runner" "$PREFIX/gvx-actions-runner" || files_failed=1
     restore "$PLIST_STAGE/unit" "$PLIST" || files_failed=1
     if [ "$created_env" = 1 ]; then rm -f "$ENV_FILE" || files_failed=1; fi
-    if [ "$running" = 1 ]; then
+    if [ "$files_failed" = 0 ] && [ "$running" = 1 ]; then
       if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
         launchctl bootstrap "$DOMAIN" "$PLIST" || service_failed=1
       fi
@@ -76,7 +76,7 @@ finish() {
     fi
   fi
   if [ "$files_failed" = 1 ]; then
-    echo "File rollback incomplete" >&2
+    echo "File rollback incomplete. Automatic restart skipped. Perform manual recovery before starting the agent." >&2
   else
     rm -rf "$BIN_STAGE" "$PLIST_STAGE"
     if [ "$service_failed" = 1 ]; then
