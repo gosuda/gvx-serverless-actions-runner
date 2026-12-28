@@ -89,10 +89,10 @@ jobs:
       - run: python3 -m unittest scripts.tests.install scripts.tests.verify_rungvx
       - name: Verify all five rungvx archives when the pin changes
         if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # Use the base actually merged into the PR checkout. The event's
+        # base SHA may predate a main update and be outside this shallow fetch.
         run: |
-          changed=$(git diff --name-only "$BASE_SHA" HEAD -- RUNGVX_VERSION)
+          changed=$(git diff --name-only HEAD^1 HEAD -- RUNGVX_VERSION)
           if [ -n "$changed" ]; then
             python3 scripts/verify_rungvx.py
           fi
